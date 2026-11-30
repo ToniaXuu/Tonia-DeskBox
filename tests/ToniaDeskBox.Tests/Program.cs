@@ -36,6 +36,7 @@ internal static class Program
         DisplayModeTests.Run();
         TidyRestoreTests.Run();
         BoxPlacementTests.Run();
+        DesktopLayerTests.Run();
 
         Console.WriteLine(new string('=', 60));
         Console.WriteLine($"通过 {_passed} 个，失败 {_failed} 个");
@@ -1029,6 +1030,95 @@ internal static class BoxPlacementTests
             Program.Equal("文档", emptied[0], "被清理的盒子名");
             Program.Check(File.Exists(Path.Combine(boxImg, "会被跳过.txt")),
                 "恢复被跳过的盒子必须原样保留");
+        });
+    }
+}
+
+/// <summary>
+/// 桌面层的 Z 序闸门。
+///
+/// 这里测的不是 Win32 能不能调通（那要靠真机跑），而是"什么情况下必须把盒子压回桌面层"
+/// 这一条判定 —— 它错了，盒子就会浮到普通应用之上，而且抬上去再也不下来。
+/// </summary>
+internal static class DesktopLayerTests
+{
+    private const long HwndTop = 0;          // 抬到普通窗口最前
+    private const long HwndTopmost = -1;     // 抬到所有窗口之上
+    private const long HwndNotTopmost = -2;  // 「取消置顶」，效果同样是抬到最前
+    private const long SomeWindow = 0x1A2B3C;
+
+    public static void Run()
+    {
+        Console.WriteLine("\n[桌面层 Z 序闸门]");
+
+        Program.Case("非置顶盒子被要求抬到最前 → 改写成沉底", () =>
+        {
+            Program.Check(DesktopLayer.ShouldHoldDown(topmost: false, changesZOrder: true, HwndTop),
+                "HWND_TOP 会把盒子拎到所有应用之上，必须拦");
+            Program.Check(DesktopLayer.ShouldHoldDown(topmost: false, changesZOrder: true, SomeWindow),
+                "插到别的窗口之前同样算往上抬");
+            Program.Check(DesktopLayer.ShouldHoldDown(topmost: false, changesZOrder: true, HwndNotTopmost),
+                "Topmost=false 走的 HWND_NOTOPMOST 也是抬到最前");
+        });
+
+        Program.Case("非置顶盒子被要求置顶 → 同样压回桌面层", () =>
+        {
+            Program.Check(DesktopLayer.ShouldHoldDown(topmost: false, changesZOrder: true, HwndTopmost),
+                "盒子没有勾置顶，就不该被塞进 topmost 带");
+        });
+
+        Program.Case("只是移动 / 改尺寸（不动 Z 序）→ 不干预", () =>
+        {
+            Program.Check(!DesktopLayer.ShouldHoldDown(topmost: false, changesZOrder: false, HwndTop),
+                "SWP_NOZORDER 的请求不牵扯叠放，拦了会打断拖动");
+        });
+
+        Program.Case("用户显式置顶的盒子 → 放行", () =>
+        {
+            Program.Check(!DesktopLayer.ShouldHoldDown(topmost: true, changesZOrder: true, HwndTopmost),
+                "置顶是用户的选择，闸门不能把功能拦掉");
+            Program.Check(!DesktopLayer.ShouldHoldDown(topmost: true, changesZOrder: true, HwndTop),
+                "置顶盒子的普通抬层也要放行");
+        });
+
+        Program.Case("已经在最底 → 不重复改写（避免自己触发自己）", () =>
+        {
+            Program.Check(!DesktopLayer.ShouldHoldDown(topmost: false, changesZOrder: true,
+                    DesktopLayer.HwndBottom.ToInt64()),
+                "已经沉底还再改写一次，就会在闸门里自激");
+        });
+
+        // ---- 守护判定（不是问「谁发的请求」，而是问「现在谁在谁下面」）----
+
+        Program.Case("盒子压在可见应用之上 → 必须压回桌面层", () =>
+        {
+            Program.Check(DesktopLayer.NeedsReassert(topmost: false, visible: true,
+                    DesktopLayer.ZBand.AboveOrdinary),
+                "点盒子 / Win+D / 面板激活都能走到这个状态，不压回去就一直是截图里的样子");
+        });
+
+        Program.Case("盒子已经在桌面层 → 连一次动作都不做", () =>
+        {
+            Program.Check(!DesktopLayer.NeedsReassert(topmost: false, visible: true,
+                    DesktopLayer.ZBand.OnDesktop),
+                "位置对的时候还下发 HWND_BOTTOM，盒子会被 300ms 一拍地反复重排，拖动会发涩");
+        });
+
+        Program.Case("盒子被压到壁纸下面（看不见了）→ 也要压回桌面层", () =>
+        {
+            Program.Check(DesktopLayer.NeedsReassert(topmost: false, visible: true,
+                    DesktopLayer.ZBand.BelowShell),
+                "走到 Z 序末尾都没遇见桌面壳，用户看到的是盒子凭空消失");
+        });
+
+        Program.Case("置顶盒子 / 隐藏盒子 → 守护不插手", () =>
+        {
+            Program.Check(!DesktopLayer.NeedsReassert(topmost: true, visible: true,
+                    DesktopLayer.ZBand.AboveOrdinary),
+                "勾了置顶就本来就该在应用之上，守护不能把它按下去");
+            Program.Check(!DesktopLayer.NeedsReassert(topmost: false, visible: false,
+                    DesktopLayer.ZBand.AboveOrdinary),
+                "隐藏的盒子不参与叠放，压它没有意义");
         });
     }
 }

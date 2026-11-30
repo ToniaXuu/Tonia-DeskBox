@@ -50,8 +50,8 @@ dotnet publish src/ToniaDeskBox/ToniaDeskBox.csproj -c Release -r win-x64 --self
 
 ```bash
 winget install JRSoftware.InnoSetup            # 只需一次
-ISCC.exe installer\ToniaDeskBox.iss /DAppVersion=0.3.1
-# → dist/ToniaDeskBox-Setup-0.3.1.exe
+ISCC.exe installer\ToniaDeskBox.iss /DAppVersion=0.3.2
+# → dist/ToniaDeskBox-Setup-0.3.2.exe
 ```
 
 安装包是**每用户安装**（`%LOCALAPPDATA%\Programs\Tonia-DeskBox`，不弹 UAC），
@@ -62,7 +62,7 @@ ISCC.exe installer\ToniaDeskBox.iss /DAppVersion=0.3.1
 程序查的是 **GitHub Releases 的最新一条**（公开仓库，匿名可读，不需要令牌）。发版只有一步：
 
 ```bash
-git tag v0.3.1 && git push origin v0.3.1
+git tag v0.3.2 && git push origin v0.3.2
 ```
 
 推 tag 触发 `.github/workflows/release.yml`：按 tag 推导版本号 → 发布 self-contained 单文件 →
@@ -87,6 +87,12 @@ dotnet run --project tools/UpdateProbe -- --download
 - 首启：生成 **1 个空盒「新建盒子」**，默认位置 `(120, 120)`；不自动创建示例盒、不自动排列
   —— 想一步到位就用托盘的「一键整理桌面…」。
 - 盒子是 Progman 的 owned window，不进任务栏 / Alt+Tab；`Process.MainWindowHandle = 0` 属正常，不是启动失败。
+- 盒子常驻**桌面层**（壁纸之上、所有普通窗口之下）。光靠 owner 不够：激活、`Topmost=false`、「呼出」都可能把窗口抬到应用上面，
+  所以 `DesktopLayer` 还装了一道 Z 序闸门 —— 非置顶盒子的一切"往上抬"请求都会被改写成 `HWND_BOTTOM`。
+  只有盒子设置里勾了「置顶」的才会真的浮在应用之上。
+- 闸门只看得见**盒子自己发起**的重排。Win+D / 「显示桌面」抬高桌面组、面板激活连 owner 一起抬，这两条都是窗口管理器内部完成的，
+  不给盒子发消息 —— 所以另有一道**守护**（`App.StartLayerGuard`，300ms 一拍）：沿真实 Z 序往下量，
+  只在真的压住了「可见、未最小化、别的进程」的窗口时才压回桌面层。位置正确时一次 `SetWindowPos` 都不发。
 - 托盘右键：新建盒子、**映射文件夹**、显示/隐藏全部、**一键整理桌面**、**一键恢复桌面**、整理盒子、
   全局盒子设置、开机自启、打开数据目录、导出备份、导入备份、检查更新、退出。
   菜单为 WPF 主题菜单，和盒子 / 面板 / 设置窗口同一套外观。**左键双击托盘 = 呼出全部盒子**。

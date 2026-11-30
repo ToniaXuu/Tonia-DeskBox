@@ -96,53 +96,46 @@ public partial class BoxWindow : Window
 
     private void OnSourceInitialized(object? sender, EventArgs e)
     {
-        var hwnd = new WindowInteropHelper(this).Handle;
-        PinToDesktop(hwnd);
+        // owner = 桌面壳（不进 Alt+Tab / Win+D 不影响），并装上 Z 序闸门：
+        // 之后任何"往上抬"的请求都会被压回桌面层，盒子不会再浮到普通应用之上
+        DesktopLayer.Attach(this, () => Box.Topmost);
     }
 
-    private const int GWL_HWNDPARENT = -8;
-
+    /// <summary>explorer 重启后 Progman 换了 HWND：重新挂一次 owner，并压回桌面层。</summary>
     public void EnsureDesktopOwner()
     {
-        if (!IsLoaded) return;
-        try { PinToDesktop(new WindowInteropHelper(this).Handle); }
+        if (!IsLoaded || Box.Topmost) return;
+        try
+        {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            // 换了 owner 就等于换了「组」，原来的叠放位置已经没有意义：强制沉底一次。
+            // owner 没变就走核验，位置本来就对的话连一次 SetWindowPos 都不会发。
+            if (DesktopLayer.Repin(hwnd)) DesktopLayer.SendToBottom(hwnd);
+            else DesktopLayer.Reassert(hwnd, topmost: false);
+        }
         catch { }
     }
 
-    // 钉到桌面：owner 设为 Progman，盒子成为"桌面组件"——
-    // 不进 Alt+Tab/任务视图、Win+D 显示桌面不影响、显示在壁纸之上普通窗口之下
-    private static void PinToDesktop(IntPtr hwnd)
+    /// <summary>
+    /// 桌面层守护的一拍（由 App 的守护定时器与激活/面板弹出回调调用）。
+    ///
+    /// 只在**真的盖住了可见的应用窗口**时才压回桌面层 —— 判定交给 DesktopLayer 去
+    /// 实测 Z 序，这里不猜。之所以要这一层，是因为有些重排既不是盒子发起的，
+    /// 也不是发给盒子的（Win+D 抬高桌面组、面板激活连 owner 一起抬），闸门看不见。
+    /// </summary>
+    public void ReassertDesktopLayer()
     {
-        var progman = FindWindow("Progman", null);
-        if (progman == IntPtr.Zero || hwnd == IntPtr.Zero) return;
-        if (GetWindowLongPtr(hwnd, GWL_HWNDPARENT) == progman) return;
-        SetWindowLongPtr(hwnd, GWL_HWNDPARENT, progman);
+        if (Box.Topmost || !IsLoaded) return;
+        try
+        {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            DesktopLayer.Reassert(hwnd, topmost: false);
+        }
+        catch
+        {
+            // 叠放顺序不理想不值得打断正在进行的交互
+        }
     }
-
-    private static IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex) =>
-        IntPtr.Size == 8
-            ? GetWindowLongPtr64(hWnd, nIndex)
-            : new IntPtr(GetWindowLong32(hWnd, nIndex));
-
-    private static IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr value) =>
-        IntPtr.Size == 8
-            ? SetWindowLongPtr64(hWnd, nIndex, value)
-            : new IntPtr(SetWindowLong32(hWnd, nIndex, value.ToInt32()));
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr FindWindow(string lpClassName, string? lpWindowName);
-
-    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
-    private static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
-
-    [DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
-    private static extern int SetWindowLong32(IntPtr hWnd, int nIndex, int value);
-
-    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
-    private static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
-
-    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
-    private static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr value);
 
     private void ApplyAppearance()
     {
@@ -765,6 +758,13 @@ public partial class BoxWindow : Window
         // 无条件把 _panel 置 null 会抹掉新面板的引用（之后点盒子就再也弹不出来了）
         panel.Closed += (_, _) => { if (ReferenceEquals(_panel, panel)) _panel = null; };
         panel.Show();
+
+        // 面板是「被盒子拥有的窗口」：它一激活，窗口管理器会把 owner（盒子）一起抬到
+        // 普通窗口最前 —— 这一步不经过盒子的任何消息，闸门拦不住。
+        // 面板该浮起来（用户刚唤出它），盒子不该：立刻补一拍，再排一拍兜住激活的余波。
+        ReassertDesktopLayer();
+        Dispatcher.BeginInvoke(DispatcherPriority.Background,
+            new Action(ReassertDesktopLayer));
     }
 
     public void SnapPanel() => _panel?.FollowOwner();
@@ -794,30 +794,27 @@ public partial class BoxWindow : Window
     /// </summary>
     public IDisposable SuppressWatcher() => _watcher.Suspend();
 
-    /// <summary>把盒子提到桌面层最前（全局热键「呼出」用）。</summary>
+    /// <summary>
+    /// 「呼出」用：把盒子放回桌面层最前。
+    /// 「桌面层最前」= 普通窗口最底（HWND_BOTTOM），不是 HWND_TOP ——
+    /// 后者会把盒子拎到所有应用之上，那正是"盒子浮在应用上面"的来源。
+    /// 只有用户显式勾了置顶的盒子才真的抬到最上层。
+    /// </summary>
     public void BringToFront()
     {
         if (!IsLoaded) return;
         try
         {
-            var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+            var hwnd = new WindowInteropHelper(this).Handle;
             if (hwnd == IntPtr.Zero) return;
-            SetWindowPos(hwnd, new IntPtr(-1) /* HWND_TOP */, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            if (Box.Topmost) DesktopLayer.SendTopmost(hwnd);
+            else DesktopLayer.SendToBottom(hwnd);
         }
         catch
         {
-            // 提不上来最多是叠放顺序不理想，不值得打断热键处理
+            // 叠放顺序不理想不值得打断热键处理
         }
     }
-
-    private const uint SWP_NOSIZE = 0x0001;
-    private const uint SWP_NOMOVE = 0x0002;
-    private const uint SWP_NOACTIVATE = 0x0010;
-
-    [DllImport("user32.dll")]
-    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
-        int X, int Y, int cx, int cy, uint uFlags);
 
     // 折叠态内容：缩略图模式下显示最多 3 个文件图标 + 总数；仅标题模式什么都不显示；
     // 空盒与拖拽经过时显示一行提示。

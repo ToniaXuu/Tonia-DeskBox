@@ -22,7 +22,6 @@ public class TrayService : IDisposable
     private readonly AppConfig _config;
     // 数据根可在设置里迁移，所以取实时值而不是构造时快照
     private readonly Func<string> _dataRoot;
-    private readonly bool _autoStart;
     private byte[]? _appIcon;
     private ContextMenu? _openMenu;
     // 托盘菜单没有父窗口：给 Popup 一个不可见的宿主席位，否则菜单会立刻自行关闭
@@ -43,11 +42,10 @@ public class TrayService : IDisposable
     public event Action? ImportRequested;
     public event Action? ExitRequested;
 
-    public TrayService(AppConfig config, Func<string> dataRoot, bool autoStart)
+    public TrayService(AppConfig config, Func<string> dataRoot)
     {
         _config = config;
         _dataRoot = dataRoot;
-        _autoStart = autoStart;
 
         _trayIcon = new TrayIcon("Tonia-DeskBox");
         _trayIcon.ContextMenuRequested += ShowMenu;
@@ -103,10 +101,19 @@ public class TrayService : IDisposable
         menu.Items.Add(new Separator());
         AddItem(menu, "全局盒子设置…", () => GlobalSettingsRequested?.Invoke());
 
+        // 勾选状态以**注册表**为准，不用本对象里的状态位：
+        // 菜单是每次点开重建的，而"开机自启"的真实状态只有一处权威来源（Run 键）。
+        // 以前这里吃的是构造时抓的 bool 快照，于是点开 → 勾上 → 再点开又是空的。
         var miAuto = AddItem(menu, "开机自启", null);
         miAuto.IsCheckable = true;
-        miAuto.IsChecked = _autoStart;
-        miAuto.Click += (_, _) => AutoStartToggled?.Invoke(miAuto.IsChecked);
+        miAuto.IsChecked = AutoStartService.IsEnabled();
+        miAuto.Click += (_, _) =>
+        {
+            // 勾选已经被 WPF 翻转成「用户想要的那个值」，交给 App 去写注册表
+            AutoStartToggled?.Invoke(miAuto.IsChecked);
+            // 写完回读：写失败（组策略 / 安全软件拦截）时，界面上的勾不能替系统说谎
+            miAuto.IsChecked = AutoStartService.IsEnabled();
+        };
 
         AddItem(menu, "打开数据目录", () =>
         {

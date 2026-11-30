@@ -27,6 +27,7 @@ public partial class App : Application
     private AppearanceTheme? _appTheme;
     private readonly List<BoxWindow> _boxWindows = new();
     private DispatcherTimer? _healTimer;
+    private DispatcherTimer? _layerTimer;
     private bool _startupCompleted;
 
     /// <summary>
@@ -84,7 +85,7 @@ public partial class App : Application
         AppIconService.Initialize(ThemeService.LightForIcons);
         _appTheme.Update(ThemeService.ResolveColor(null), AppearanceTheme.DefaultOpacity, "新建盒子");
 
-        _tray = new TrayService(Config, () => Store.DataRoot, Config.Settings.Autorun || AutoStartService.IsEnabled());
+        _tray = new TrayService(Config, () => Store.DataRoot);
         WireTray();
         SetupHotkeys();
 
@@ -97,6 +98,8 @@ public partial class App : Application
         _healTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
         _healTimer.Tick += (_, _) => HealBoxes();
         _healTimer.Start();
+
+        StartLayerGuard();
 
         _ = PrefetchIconsAsync();
         _startupCompleted = true;
@@ -221,7 +224,7 @@ public partial class App : Application
     public string CurrentShowHotkey => _hotkeys?.ShowHotkey ?? "";
     public string CurrentHideHotkey => _hotkeys?.HideHotkey ?? "";
 
-    /// <summary>呼出全部盒子并提到桌面层最前。托盘双击与热键共用。</summary>
+    /// <summary>呼出全部盒子并放回桌面层最前。托盘双击与热键共用。</summary>
     private void ShowAllAndFront()
     {
         foreach (var w in _boxWindows.ToList())
@@ -229,8 +232,9 @@ public partial class App : Application
             if (!w.IsLoaded) continue;
             if (w.Box.Hidden) w.SetVisible(true);
         }
-        // 逐窗提层放在显示之后：刚 Show 的窗口此刻才拿到有效 HWND
-        foreach (var w in _boxWindows.ToList())
+        // 逐窗落位放在显示之后：刚 Show 的窗口此刻才拿到有效 HWND。
+        // 倒序下发：每次落位都是"沉到桌面层最前"，正序会把盒子的叠放次序整个翻过来
+        foreach (var w in _boxWindows.AsEnumerable().Reverse().ToList())
             w.BringToFront();
     }
 
@@ -263,6 +267,43 @@ public partial class App : Application
                 try { await IconService.GetAsync(file); }
                 catch { }
             }
+        }
+    }
+
+    /// <summary>
+    /// 桌面层守护：盒子必须始终待在「壁纸之上、普通窗口之下」。
+    ///
+    /// 为什么不能只靠 Z 序闸门：闸门只能拦住**盒子自己发起**的重排（WM_WINDOWPOSCHANGING）。
+    /// 但真实世界还有两条路能把它抬到应用之上，而它们都不给盒子发消息 ——
+    /// <list type="bullet">
+    ///   <item>Win+D / 「显示桌面」把桌面这一组窗口整体抬高（盒子 owner 是桌面，跟着上去）；</item>
+    ///   <item>面板（被盒子拥有的窗口）激活时，窗口管理器连 owner 一起抬。</item>
+    /// </list>
+    /// 一旦抬上去，闸门和激活回调都看不见，盒子就会一直浮在应用上面 —— 也就是用户截图里那种状态。
+    ///
+    /// 所以这里换成「按节拍量」：每 300ms 沿真实 Z 序看一眼，只有真的压住了可见的应用窗口
+    /// 才下发一次 HWND_BOTTOM。位置正确时一次 SetWindowPos 都不发，代价是每拍几百纳秒的链表遍历。
+    /// 300ms 是「察觉不到」和「不浪费」之间的折中：激活路径上还有一次零延迟的补拍（见 DesktopLayer.Attach）。
+    /// </summary>
+    private void StartLayerGuard()
+    {
+        if (_layerTimer != null) return;
+        _layerTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(300),
+        };
+        _layerTimer.Tick += (_, _) => GuardDesktopLayer();
+        _layerTimer.Start();
+    }
+
+    private void GuardDesktopLayer()
+    {
+        // 迁移期间盒子在重建，别在这里插一脚
+        if (StorageBusy) return;
+        foreach (var w in _boxWindows.ToList())
+        {
+            if (!w.IsLoaded) continue;
+            w.ReassertDesktopLayer();
         }
     }
 
@@ -1009,7 +1050,10 @@ public partial class App : Application
         try
         {
             AutoStartService.Set(enabled);
-            Config.Settings.Autorun = enabled;
+            // 落盘写的是**注册表的实际结果**，不是用户点的那一下：
+            // 写注册表可能被组策略 / 安全软件拦掉，配置替系统说谎的话，
+            // 下次启动就会按错的「已开启」状态去渲染菜单。
+            Config.Settings.Autorun = AutoStartService.IsEnabled();
             Store.Save(Config);
         }
         catch (Exception ex)
@@ -1342,8 +1386,7 @@ public partial class App : Application
         // 托盘持有的是旧配置对象，必须重建，否则菜单里的外观与自启勾选还是旧的
         _tray?.Dispose();
         _tray = null;
-        _tray = new TrayService(Config, () => Store.DataRoot,
-            Config.Settings.Autorun || AutoStartService.IsEnabled());
+        _tray = new TrayService(Config, () => Store.DataRoot);
         WireTray();
 
         // 备份里可能带一套不同的热键配置，重新注册一次
@@ -1393,6 +1436,7 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _layerTimer?.Stop();
         ThemeService.Changed -= OnThemeChanged;
         ThemeService.Shutdown();
         _hotkeys?.Dispose();
