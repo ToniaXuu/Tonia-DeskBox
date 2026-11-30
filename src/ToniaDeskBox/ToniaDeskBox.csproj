@@ -19,7 +19,7 @@
          程序内「关于」三处必须一致，改版本只需改这一行 + installer 里的同名默认值。
          AssemblyVersion / FileVersion / InformationalVersion 全部由它推导，
          这样 CI 用 -p:Version=x.y.z 注入时，文件属性也会跟着变。 -->
-    <Version>0.3.2</Version>
+    <Version>0.3.3</Version>
     <Product>Tonia-DeskBox</Product>
     <AssemblyTitle>Tonia-DeskBox</AssemblyTitle>
     <Description>桌面盒子整理工具</Description>
@@ -27,7 +27,7 @@
     <Copyright>Copyright © 2026 Tonia</Copyright>
 
     <!-- 默认会在 InformationalVersion 后面拼 "+提交哈希"，更新检查要按语义版本比较，
-         这里关掉，保证 AssemblyInformationalVersion 就是干净的 0.3.2 -->
+         这里关掉，保证 AssemblyInformationalVersion 就是干净的 0.3.3 -->
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
 
     <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>

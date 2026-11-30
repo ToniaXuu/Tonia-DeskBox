@@ -130,6 +130,10 @@ public partial class BoxWindow : Window
         {
             var hwnd = new WindowInteropHelper(this).Handle;
             DesktopLayer.Reassert(hwnd, topmost: false);
+
+            // 面板若也选了桌面层，它得跟着一起守：点面板里的任何东西都会把它激活、
+            // 连 owner 一起抬到普通窗口最前，一拍不压回去就又是"盖住应用"。
+            if (_panel is { OnDesktopLayer: true } panel) panel.ReassertDesktopLayer();
         }
         catch
         {
@@ -752,7 +756,16 @@ public partial class BoxWindow : Window
 
     private void OpenPanel(PanelOpenMode mode)
     {
-        var panel = new PanelWindow(this, Box, _config, _store, mode);
+        // 面板层级只有一条规则：
+        //   前台应用**没最大化** → 面板按普通弹层走，允许遮挡应用（用户此刻就在桌面上下文里操作）；
+        //   前台应用**最大化了** → 面板退回桌面层，不去打扰全屏干活。
+        // 「上一次前台是谁」由守护定时器维护（点盒子的瞬间前台已经是盒子自己了）。
+        bool onDesktop = DesktopLayer.PanelStaysOnDesktop(Box.Topmost, DesktopLayer.LastAppMaximized());
+
+        var panel = new PanelWindow(this, Box, _config, _store, mode)
+        {
+            OnDesktopLayer = onDesktop,
+        };
         _panel = panel;
         // 收起过的旧窗口销毁是延后一点的，其间可能已经有新面板顶上来；
         // 无条件把 _panel 置 null 会抹掉新面板的引用（之后点盒子就再也弹不出来了）

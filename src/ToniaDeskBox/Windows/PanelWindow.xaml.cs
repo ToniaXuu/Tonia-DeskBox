@@ -128,6 +128,15 @@ public partial class PanelWindow : Window
     private bool _introAnimating;
     private DispatcherTimer? _closeGuard;
 
+    /// <summary>
+    /// 面板是否跟盒子一起待在**桌面层**（壁纸之上、普通窗口之下）。
+    ///
+    /// 由盒子在被点开的那一刻决定：盒子还露在桌面空地上 → true，面板也不去盖应用；
+    /// 盒子已经被应用压住 → false，面板必须浮上来，否则用户点了没反应。
+    /// 定下来之后不再重算 —— 面板开着的这几秒里盒子可能被拖动，位置连续视觉才不会跳。
+    /// </summary>
+    public bool OnDesktopLayer { get; set; }
+
     public PanelWindow(BoxWindow owner, BoxConfig box, AppConfig config, ConfigStore store,
         PanelOpenMode mode = PanelOpenMode.Browse)
     {
@@ -325,6 +334,24 @@ public partial class PanelWindow : Window
     /// <summary>是否因为被别的卡片压住而转成了不透明（供验证工具断言）。</summary>
     internal bool IsOpaqueForOverlap => _opaqueForOverlap;
 
+    /// <summary>
+    /// 把面板压回桌面层（只在 <see cref="OnDesktopLayer"/> 时有效）。
+    /// 走的是和盒子同一套「先量后压」：位置已经对了就一次 SetWindowPos 都不发。
+    /// </summary>
+    public void ReassertDesktopLayer()
+    {
+        if (!OnDesktopLayer || !IsLoaded) return;
+        try
+        {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            DesktopLayer.Reassert(hwnd, topmost: false);
+        }
+        catch
+        {
+            // 叠放顺序不理想不值得打断面板里的交互
+        }
+    }
+
     public void ClosePanel()
     {
         if (_closing) return;
@@ -332,6 +359,11 @@ public partial class PanelWindow : Window
         // 用户主动收起（Esc / × / 失焦 / 再点盒子）才播缩回动画；
         // Owner 销毁时走的是 Close()，那条路径不该为了动画拖慢退出
         _animateOnClose = true;
+
+        // 收起的这 150ms 不该再压在应用上面 —— 但只对「本来就待在桌面层」的那一档生效：
+        // 那种情况下盒子会先被激活、连 owned 面板一起抬到最前，退场动画就整个播在应用前面。
+        // 「允许遮挡应用」那一档保持原样（它本来就该在最前，收起时突然沉底反而像"啪"地消失）。
+        if (OnDesktopLayer) DropToDesktopLayer();
 
         // 以前是「先 Close() 再在 OnClosing 里 e.Cancel 掉」：那条路必须先跑完
         // WPF 整套关闭流程（去激活、重新激活 Owner、一串窗口消息），才轮得到我们播动画。
@@ -344,6 +376,25 @@ public partial class PanelWindow : Window
         }
         try { Close(); }
         catch (InvalidOperationException) { }
+    }
+
+    /// <summary>
+    /// 收起路径专用：**无条件**沉底（不量、不判断档位）。
+    /// 顺序是「先让盒子落位，再把面板落到盒子之上」—— 盒子还悬在应用前面时压面板，
+    /// 面板会因为"owned 必须在 owner 之上"被一起顶在前排。
+    /// </summary>
+    private void DropToDesktopLayer()
+    {
+        try
+        {
+            _owner.ReassertDesktopLayer();
+            var hwnd = new WindowInteropHelper(this).Handle;
+            DesktopLayer.SendToBottom(hwnd);
+        }
+        catch
+        {
+            // 收起过程本身不能因为叠放顺序出问题而中断
+        }
     }
 
     /// <summary>正在播收起动画（关闭请求已经受理，窗口还没销毁）。</summary>

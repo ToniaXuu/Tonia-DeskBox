@@ -300,6 +300,11 @@ public partial class App : Application
     {
         // 迁移期间盒子在重建，别在这里插一脚
         if (StorageBusy) return;
+
+        // 顺手记一下「上一次前台是哪个应用」：点盒子的那一刻前台已经变成盒子自己了，
+        // 等到要判断「应用是否最大化」时再问就晚了（见 DesktopLayer.RememberForeground）。
+        DesktopLayer.RememberForeground();
+
         foreach (var w in _boxWindows.ToList())
         {
             if (!w.IsLoaded) continue;

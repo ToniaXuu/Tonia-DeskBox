@@ -1111,6 +1111,28 @@ internal static class DesktopLayerTests
                 "走到 Z 序末尾都没遇见桌面壳，用户看到的是盒子凭空消失");
         });
 
+        // ---- 面板（被盒子拥有的窗口）的层级策略 ----
+        // 规则只有一条：应用没最大化 → 面板照常弹在最前（允许遮挡）；
+        // 应用最大化了 → 面板退回桌面层，不打扰全屏干活。
+
+        Program.Case("应用没最大化 → 面板可以遮挡应用", () =>
+        {
+            Program.Check(!DesktopLayer.PanelStaysOnDesktop(topmost: false, appMaximized: false),
+                "平时就是从桌面点开盒子，弹层挡在应用前面是预期行为");
+        });
+
+        Program.Case("应用最大化 → 面板退回桌面层", () =>
+        {
+            Program.Check(DesktopLayer.PanelStaysOnDesktop(topmost: false, appMaximized: true),
+                "全屏干活时不打扰：面板不盖住最大化窗口");
+        });
+
+        Program.Case("置顶盒子 → 一律不约束面板层级", () =>
+        {
+            Program.Check(!DesktopLayer.PanelStaysOnDesktop(topmost: true, appMaximized: true),
+                "盒子本身被勾了置顶，它的面板也该跟着在最前");
+        });
+
         Program.Case("置顶盒子 / 隐藏盒子 → 守护不插手", () =>
         {
             Program.Check(!DesktopLayer.NeedsReassert(topmost: true, visible: true,

@@ -44,6 +44,9 @@ internal static class DesktopLayer
     internal static readonly IntPtr HwndBottom = new(1);
     private static readonly IntPtr HwndTopmost = new(-1);
 
+    /// <summary>上一次前台的宿主应用（由 <see cref="RememberForeground"/> 维护）。</summary>
+    private static IntPtr _lastAppForeground;
+
     private const uint SWP_NOSIZE = 0x0001;
     private const uint SWP_NOMOVE = 0x0002;
     private const uint SWP_NOZORDER = 0x0004;
@@ -71,7 +74,6 @@ internal static class DesktopLayer
         public int Width => Right - Left;
         public int Height => Bottom - Top;
     }
-
     /// <summary>
     /// 窗口现在待在哪个「带」里 —— <see cref="NeedsReassert"/> 的唯一输入。
     /// </summary>
@@ -189,6 +191,54 @@ internal static class DesktopLayer
         => !topmost && visible && band != ZBand.OnDesktop;
 
     /// <summary>
+    /// 面板的层级策略（纯函数，便于回归）：
+    ///
+    /// **应用没最大化 → 面板按普通弹层走，允许遮挡应用**（用户此刻在桌面上下文里操作，
+    /// 弹层挡住应用是预期行为）；**应用最大化了 → 面板退回桌面层**，不打扰全屏干活。
+    /// 只有「置顶盒子」不受这条约束 —— 那种盒子的一切本来就该在最前。
+    /// </summary>
+    /// <param name="topmost">盒子是否被用户显式勾了「置顶」。</param>
+    /// <param name="appMaximized">盒子点开时，前台那个应用是否处于最大化。</param>
+    internal static bool PanelStaysOnDesktop(bool topmost, bool appMaximized)
+        => !topmost && appMaximized;
+
+    /// <summary>
+    /// 记下「上一次前台是哪个应用窗口」。
+    ///
+    /// 点盒子的瞬间前台已经变成盒子自己了（激活先于鼠标点击到达），
+    /// 那一刻再去问 GetForegroundWindow 只会问到自己 —— 所以由守护定时器每拍顺手记一次，
+    /// 点开面板时用这份记录判断「应用是不是最大化」。
+    /// </summary>
+    public static void RememberForeground()
+    {
+        var fg = GetForegroundWindow();
+        if (fg == IntPtr.Zero) return;
+        if (IsDesktopChrome(fg))
+        {
+            _lastAppForeground = IntPtr.Zero;   // 桌面 / 任务栏在前：没有「正在用的应用」
+            return;
+        }
+        GetWindowThreadProcessId(fg, out uint pid);
+        if (pid == GetCurrentProcessId()) return;   // 自己的盒子 / 面板在前：留着上一次的记录
+        _lastAppForeground = fg;
+    }
+
+    /// <summary>上一次前台的宿主应用是否最大化（拿不到就按「没最大化」处理，面板照常弹在最前）。</summary>
+    public static bool LastAppMaximized()
+    {
+        var h = _lastAppForeground;
+        if (h == IntPtr.Zero || !IsWindow(h)) return false;
+        return IsZoomed(h);
+    }
+
+    /// <summary>壁纸层 / 图标层：Z 序里最有资格当「底」的窗口。</summary>
+    private static bool IsShellWallpaper(IntPtr hwnd) => ClassNameOf(hwnd) is "Progman" or "WorkerW";
+
+    /// <summary>桌面外壳（壁纸层 + 任务栏）：命中这里不算「某个应用在用」。</summary>
+    private static bool IsDesktopChrome(IntPtr hwnd) =>
+        IsShellWallpaper(hwnd) || ClassNameOf(hwnd) is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd";
+
+    /// <summary>
     /// 沿 Z 序往下走，判断窗口现在待在哪个带里。
     /// 走到桌面壳就是「在桌面层」；中途遇到普通应用窗口是「越级」；
     /// 一路走到底都没见着壳，说明被压到壁纸下面去了。
@@ -204,7 +254,7 @@ internal static class DesktopLayer
             cur = GetWindow(cur, GW_HWNDNEXT);
             if (cur == IntPtr.Zero) return ZBand.BelowShell;   // 走到头都没有壳：跑到壁纸下面了
             if (cur == shell) return ZBand.OnDesktop;          // 到桌面壳了，位置正确
-            if (IsDesktopClass(cur)) return ZBand.OnDesktop;   // WorkerW / Progman 的变体
+            if (IsShellWallpaper(cur)) return ZBand.OnDesktop;  // WorkerW / Progman 的变体
             if (IsOrdinaryWindow(cur, self)) return ZBand.AboveOrdinary;
         }
 
@@ -230,12 +280,6 @@ internal static class DesktopLayer
         if (pid == 0 || pid == self) return false;
         if (!GetWindowRect(hwnd, out var r)) return false;
         return r.Width > 0 && r.Height > 0;
-    }
-
-    private static bool IsDesktopClass(IntPtr hwnd)
-    {
-        var name = ClassNameOf(hwnd);
-        return name == "Progman" || name == "WorkerW";
     }
 
     private static string ClassNameOf(IntPtr hwnd)
@@ -316,7 +360,16 @@ internal static class DesktopLayer
     private static extern bool IsWindowVisible(IntPtr hWnd);
 
     [DllImport("user32.dll")]
+    private static extern bool IsWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
     private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsZoomed(IntPtr hWnd);
 
     [DllImport("user32.dll")]
     private static extern bool GetWindowRect(IntPtr hWnd, out Rect lpRect);
