@@ -22,7 +22,9 @@ public class TrayService : IDisposable
     private readonly AppConfig _config;
     // 数据根可在设置里迁移，所以取实时值而不是构造时快照
     private readonly Func<string> _dataRoot;
+    private readonly Action<string>? _log;
     private byte[]? _appIcon;
+    private int _beats;
     private ContextMenu? _openMenu;
     // 托盘菜单没有父窗口：给 Popup 一个不可见的宿主席位，否则菜单会立刻自行关闭
     private Window? _menuHost;
@@ -42,12 +44,18 @@ public class TrayService : IDisposable
     public event Action? ImportRequested;
     public event Action? ExitRequested;
 
-    public TrayService(AppConfig config, Func<string> dataRoot)
+    public TrayService(AppConfig config, Func<string> dataRoot, Action<string>? log = null)
     {
         _config = config;
         _dataRoot = dataRoot;
+        _log = log;
 
-        _trayIcon = new TrayIcon("Tonia-DeskBox");
+        _trayIcon = new TrayIcon("Tonia-DeskBox")
+        {
+            // DPI / 任务栏尺寸变化时，TrayIcon 需要重新取一份 ICO 字节挑合适尺寸
+            IconProvider = AppIconService.LoadTrayIconBytes,
+            Logger = message => _log?.Invoke($"[托盘] {message}"),
+        };
         _trayIcon.ContextMenuRequested += ShowMenu;
         // 双击托盘直接呼出全部盒子：和全局热键是同一套动作
         _trayIcon.DoubleClicked += () => ShowAllRequested?.Invoke();
@@ -57,10 +65,34 @@ public class TrayService : IDisposable
         AppIconService.ThemeChanged += OnThemeChanged;
     }
 
+    /// <summary>图标是否真的挂在任务栏上（供自愈节拍判断，也方便排查）。</summary>
+    public bool IsIconAttached => _trayIcon.IsAttached;
+
     private void SetIcon()
     {
         _appIcon = AppIconService.LoadTrayIconBytes();
-        _trayIcon.SetIcon(_appIcon);
+        if (_appIcon == null) _log?.Invoke("[托盘] 取不到 ICO 字节，退回系统默认图标");
+        if (!_trayIcon.SetIcon(_appIcon)) _log?.Invoke("[托盘] 图标挂载失败，交给自愈节拍重试");
+    }
+
+    /// <summary>
+    /// 托盘的自愈入口，由 App 的自愈定时器（3s）调用。
+    ///
+    /// 两层节奏：句柄没了（首启时资源没读到 / 被销毁）就整份重建；
+    /// 句柄还在就只做挂载探针 —— 已挂载时每 10 拍（约 30s）探一次，未挂载时每拍都试
+    /// （<see cref="TrayIcon.EnsureVisible"/> 内部有 4s→60s 退避，不会打爆 explorer）。
+    /// 探针本身是 NIM_MODIFY，图标在位时对用户完全无感。
+    /// </summary>
+    public void EnsureIconAttached()
+    {
+        if (!_trayIcon.HasIcon)
+        {
+            SetIcon();
+            return;
+        }
+
+        if (_trayIcon.IsAttached && ++_beats % 10 != 0) return;
+        _trayIcon.EnsureVisible();
     }
 
     // ---------- 托盘菜单（WPF，与其它窗口同一套外观） ----------

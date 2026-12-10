@@ -85,7 +85,7 @@ public partial class App : Application
         AppIconService.Initialize(ThemeService.LightForIcons);
         _appTheme.Update(ThemeService.ResolveColor(null), AppearanceTheme.DefaultOpacity, "新建盒子");
 
-        _tray = new TrayService(Config, () => Store.DataRoot);
+        _tray = new TrayService(Config, () => Store.DataRoot, Store.Log);
         WireTray();
         SetupHotkeys();
 
@@ -95,8 +95,15 @@ public partial class App : Application
         foreach (var box in Config.Boxes)
             ShowBox(box);
 
+        // 自愈节拍：一个定时器同时照看盒子和托盘。
+        // 盒子每拍检查存活与落位；托盘只在「没挂上」时每拍重试，挂上了就每 10 拍做一次
+        // 轻量探针（见 TrayService.EnsureIconAttached）—— explorer 重启、开机抢跑都能自己回来。
         _healTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
-        _healTimer.Tick += (_, _) => HealBoxes();
+        _healTimer.Tick += (_, _) =>
+        {
+            HealBoxes();
+            _tray?.EnsureIconAttached();
+        };
         _healTimer.Start();
 
         StartLayerGuard();
@@ -1391,7 +1398,7 @@ public partial class App : Application
         // 托盘持有的是旧配置对象，必须重建，否则菜单里的外观与自启勾选还是旧的
         _tray?.Dispose();
         _tray = null;
-        _tray = new TrayService(Config, () => Store.DataRoot);
+        _tray = new TrayService(Config, () => Store.DataRoot, Store.Log);
         WireTray();
 
         // 备份里可能带一套不同的热键配置，重新注册一次

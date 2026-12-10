@@ -50,8 +50,8 @@ dotnet publish src/ToniaDeskBox/ToniaDeskBox.csproj -c Release -r win-x64 --self
 
 ```bash
 winget install JRSoftware.InnoSetup            # 只需一次
-ISCC.exe installer\ToniaDeskBox.iss /DAppVersion=0.3.3
-# → dist/ToniaDeskBox-Setup-0.3.3.exe
+ISCC.exe installer\ToniaDeskBox.iss /DAppVersion=0.3.4
+# → dist/ToniaDeskBox-Setup-0.3.4.exe
 ```
 
 安装包是**每用户安装**（`%LOCALAPPDATA%\Programs\Tonia-DeskBox`，不弹 UAC），
@@ -62,7 +62,7 @@ ISCC.exe installer\ToniaDeskBox.iss /DAppVersion=0.3.3
 程序查的是 **GitHub Releases 的最新一条**（公开仓库，匿名可读，不需要令牌）。发版只有一步：
 
 ```bash
-git tag v0.3.3 && git push origin v0.3.3
+git tag v0.3.4 && git push origin v0.3.4
 ```
 
 推 tag 触发 `.github/workflows/release.yml`：按 tag 推导版本号 → 发布 self-contained 单文件 →
@@ -337,9 +337,14 @@ dotnet run --project tools/UpdateProbe -- --download
   跟随全局默认外观（没配过全局设置时取第一个盒子的外观）。托盘菜单没有父窗口，用一个 1×1 全透明宿主窗口
   作为 `PlacementTarget`，弹出前先激活宿主、收起后把前台还给原窗口；**不能在弹出后再抢前台或 `Focus()`**，
   否则 Popup 会立刻失去捕获而自动关闭。
-- **托盘图标不再依赖 WinForms**：`Services/TrayIcon.cs` 直接调 `Shell_NotifyIcon`，消息由 HWND_MESSAGE
-  消息窗口接收；ICO 字节经 `CreateIconFromResourceEx` 转成 HICON（按 16px 挑最合适的那张）。
-  explorer 重启后靠 `TaskbarCreated` 广播自动重挂图标。
+- **托盘图标不再依赖 WinForms**：`Services/TrayIcon.cs` 直接调 `Shell_NotifyIcon`，消息由一个
+  **隐藏的顶层窗口**（`WS_POPUP` + `WS_EX_TOOLWINDOW`）接收；ICO 字节经 `CreateIconFromResourceEx`
+  转成 HICON，尺寸按 `GetSystemMetricsForDpi(SM_CXSMICON)` 跟随 DPI。
+  这里不能用 `HWND_MESSAGE` 消息专用窗口——它按 Win32 定义**不接收广播消息**，而 `TaskbarCreated`
+  正是 `HWND_BROADCAST`，用消息窗口会导致 explorer 一重启图标就永久消失。
+  自愈分两层：`TaskbarCreated` 广播负责 explorer 重启后重挂；App 的 3s 自愈节拍再兜一层
+  （未挂载时重试、已挂载时每 30s 做一次 `NIM_MODIFY` 存在性探针），`NIM_MODIFY` 失败会自动降级
+  为 `NIM_ADD`，所有失败都带退避并写进 `error.log`。
 - **样式集中在一个字典**：`Themes/SharedStyles.xaml`（滑块、勾选框、输入框、滚动条、按钮、色板、右键菜单、
   菜单项、分隔线、工具提示）；`App.xaml` 只负责合并它，`AppearanceTheme` 只负责 `Theme.*` 笔刷。
   这样样式可独立加载（验证宿主直接 `Application.LoadComponent` 这个字典，不会触发真实启动逻辑）。
