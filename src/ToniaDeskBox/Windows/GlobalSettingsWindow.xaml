@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="全局盒子设置"
         Icon="{DynamicResource AppIcon}"
-        Width="470"
+        Width="480"
         SizeToContent="Height"
         WindowStyle="None"
         AllowsTransparency="True"
@@ -12,14 +12,16 @@
         ShowInTaskbar="False"
         WindowStartupLocation="CenterScreen"
         FontFamily="Microsoft YaHei UI"
-        FontSize="13">
+        FontSize="13"
+        TextOptions.TextFormattingMode="Display"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
     <!-- 与「盒子设置」及盒子 / 面板共用同一套 Theme.* 笔刷 -->
     <Grid Margin="24">
         <Border x:Name="ShadowCaster" CornerRadius="14"
-                Background="{DynamicResource Theme.ShadowFill}">
-            <Border.Effect>
-                <DropShadowEffect BlurRadius="18" ShadowDepth="3" Opacity="0.45"/>
-            </Border.Effect>
+                Background="{DynamicResource Theme.ShadowFill}"
+                Effect="{StaticResource DialogShadow}">
+
         </Border>
 
         <Border x:Name="ChromeBorder"
@@ -33,11 +35,6 @@
                     <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
 
-                <Rectangle Grid.RowSpan="2" Height="2" VerticalAlignment="Top"
-                           Margin="10,0,10,0" RadiusX="1" RadiusY="1"
-                           Fill="{DynamicResource Theme.Accent}"
-                           IsHitTestVisible="False"/>
-
                 <Border x:Name="TitleBar" Grid.Row="0"
                         Background="{DynamicResource Theme.TitleBar}" CornerRadius="13,13,0,0"
                         MouseLeftButtonDown="OnTitleBarMouseDown">
@@ -49,28 +46,19 @@
                             <TextBlock Text="全局盒子设置" Foreground="{DynamicResource Theme.Text}" FontWeight="SemiBold"
                                        Margin="8,0,0,0" VerticalAlignment="Center"/>
                         </StackPanel>
-                        <Button Width="30" Height="30" HorizontalAlignment="Right" VerticalAlignment="Center"
-                                Margin="0,0,8,0" Click="OnClose" Cursor="Hand"
-                                ToolTip="关闭">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border x:Name="Bd" Background="Transparent" CornerRadius="6">
-                                        <Path Data="M 0,0 L 9,9 M 9,0 L 0,9"
-                                              Stroke="{DynamicResource Theme.Icon}" StrokeThickness="1.4"
-                                              HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <ControlTemplate.Triggers>
-                                        <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Theme.Danger}"/>
-                                        </Trigger>
-                                    </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                            </Button.Template>
-                        </Button>
+                        <Button Style="{StaticResource DialogCloseButton}"
+                                HorizontalAlignment="Right" VerticalAlignment="Center"
+                                Margin="0,0,8,0" Click="OnClose"/>
                     </Grid>
                 </Border>
 
-                <Grid Grid.Row="1" Margin="20,16,20,18">
+                <!-- 小屏 / 高 DPI 下必须能滚：从标题到「确定」接近 700 DIP，
+                     1366×768@125% 只有约 580 可用高度，不给滚动条主按钮就永远够不到。
+                     迁移遮罩期间整块内容还要 IsEnabled=false —— 遮罩只挡鼠标，
+                     Enter / Esc 仍会打到下面的 IsDefault / IsCancel 按钮上。 -->
+                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"
+                              HorizontalScrollBarVisibility="Disabled">
+                <Grid x:Name="ContentRoot" Margin="20,16,20,18">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
@@ -119,31 +107,32 @@
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <Slider x:Name="OpacitySlider" Minimum="0" Maximum="100" Margin="0,0,12,0"
+                        <Slider x:Name="OpacitySlider" Minimum="11" Maximum="100" Margin="0,0,12,0"
                                 Style="{StaticResource ModernSlider}" VerticalAlignment="Center"
+                                ToolTip="11% 是保证文字可读的底色下限，再低就只剩描边了"
                                 ValueChanged="OnPreviewChanged"/>
                         <TextBox x:Name="OpacityBox" Grid.Column="1" Style="{StaticResource NumberBox}"
-                                 ToolTip="范围：0～100（%）"
+                                 ToolTip="范围：11～100（%）：11% 是保证文字可读的底色下限"
                                  KeyDown="OnValueBoxKeyDown" LostFocus="OnValueBoxLostFocus"/>
                         <TextBlock Grid.Column="2" Text="%" Foreground="{DynamicResource Theme.TextSecondary}"
                                    Margin="7,0,0,0" VerticalAlignment="Center" Width="14"/>
                     </Grid>
 
-                    <TextBlock Grid.Row="2" Grid.Column="0" Text="菜单" Foreground="{DynamicResource Theme.TextSecondary}"
+                    <TextBlock Grid.Row="2" Grid.Column="0" Text="菜单最低" Foreground="{DynamicResource Theme.TextSecondary}"
                                VerticalAlignment="Center" Margin="0,0,0,14"
-                               ToolTip="右键菜单 / 托盘菜单的不透明度"/>
+                               ToolTip="右键菜单 / 托盘菜单的最低不透明度"/>
                     <Grid Grid.Row="2" Grid.Column="1" Margin="0,0,0,14">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <Slider x:Name="MenuOpacitySlider" Minimum="0" Maximum="100" Margin="0,0,12,0"
+                        <Slider x:Name="MenuOpacitySlider" Minimum="60" Maximum="100" Margin="0,0,12,0"
                                 Style="{StaticResource ModernSlider}" VerticalAlignment="Center"
-                                ToolTip="菜单面板的不透明度，独立于盒子；默认比盒子更实，避免叠在卡片上读不清"
+                                ToolTip="菜单面板的最低不透明度，独立于盒子；默认比盒子更实，避免叠在卡片上读不清。菜单压住别的卡片时会自动抬到不透明"
                                 ValueChanged="OnMenuOpacityChanged"/>
                         <TextBox x:Name="MenuOpacityBox" Grid.Column="1" Style="{StaticResource NumberBox}"
-                                 ToolTip="范围：0～100（%）"
+                                 ToolTip="范围：60～100（%）：低于盒子的不透明度没有意义，会被盒子吃掉"
                                  KeyDown="OnValueBoxKeyDown" LostFocus="OnValueBoxLostFocus"/>
                         <TextBlock Grid.Column="2" Text="%" Foreground="{DynamicResource Theme.TextSecondary}"
                                    Margin="7,0,0,0" VerticalAlignment="Center" Width="14"/>
@@ -308,6 +297,7 @@
                                 Click="OnCancelTheme"/>
                     </StackPanel>
                 </Grid>
+                </ScrollViewer>
             </Grid>
         </Border>
 
@@ -316,20 +306,7 @@
             <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Width="330">
                 <TextBlock x:Name="BusyTitle" Text="正在迁移…" HorizontalAlignment="Center"
                            Foreground="White" FontSize="14" FontWeight="SemiBold"/>
-                <ProgressBar x:Name="BusyBar" Height="6" Margin="0,16,0,0"
-                             Minimum="0" Maximum="100" Value="0"
-                             BorderThickness="0" Background="Transparent">
-                    <ProgressBar.Template>
-                        <ControlTemplate TargetType="ProgressBar">
-                            <Grid>
-                                <Border Background="#40FFFFFF" CornerRadius="3"/>
-                                <Border x:Name="PART_Track"/>
-                                <Border x:Name="PART_Indicator" HorizontalAlignment="Left"
-                                        Background="{DynamicResource Theme.Accent}" CornerRadius="3"/>
-                            </Grid>
-                        </ControlTemplate>
-                    </ProgressBar.Template>
-                </ProgressBar>
+                <ProgressBar x:Name="BusyBar" Minimum="0" Maximum="100" Value="0" Style="{StaticResource ModernProgressOnOverlay}" Margin="0,16,0,0"/>
                 <TextBlock x:Name="BusyDetail" Margin="0,12,0,0" HorizontalAlignment="Center"
                            Foreground="#D9FFFFFF" FontSize="11" TextAlignment="Center"
                            TextWrapping="Wrap" MaxHeight="34" TextTrimming="CharacterEllipsis"/>

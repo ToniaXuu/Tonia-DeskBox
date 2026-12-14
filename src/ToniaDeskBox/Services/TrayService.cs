@@ -119,7 +119,8 @@ public class TrayService : IDisposable
         var (back, opacity) = ResolveAppearance();
         AppearanceTheme.Attach(menu).Update(
             ThemeService.ResolveColor(back), opacity, "托盘菜单",
-            minAlpha: Math.Max(0.96, _config.Settings.MenuOpacity));
+            // 不再夹 0.96：那个下限让滑杆 0~96 整段无效，和「菜单最低」的语义直接冲突
+            minAlpha: _config.Settings.MenuOpacity);
 
         AddItem(menu, "新建盒子", () => NewBoxRequested?.Invoke());
         AddItem(menu, "映射文件夹…", () => MapFolderRequested?.Invoke());

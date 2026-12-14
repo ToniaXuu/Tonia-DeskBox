@@ -31,6 +31,8 @@ public partial class GlobalSettingsWindow : Window
     public GlobalSettingsWindow(AppConfig config, ConfigStore store)
     {
         InitializeComponent();
+        // 内容比 768p 的工作区还高，必须给窗口一个上限、让里面的 ScrollViewer 接管
+        MaxHeight = Math.Max(320, SystemParameters.WorkArea.Height - 80);
         _theme = AppearanceTheme.Attach(this);
         _config = config;
         _store = store;
@@ -152,6 +154,9 @@ public partial class GlobalSettingsWindow : Window
 
     private void SyncValueBoxes()
     {
+        // 滑杆改 Minimum 会在 XAML 加载期就触发一次 ValueChanged，
+        // 那一刻后面的控件还没构造出来（MenuOpacityBox 仍是 null）
+        if (!IsInitialized) return;
         OpacityBox.Text = $"{Math.Round(OpacitySlider.Value):0}";
         MenuOpacityBox.Text = $"{Math.Round(MenuOpacitySlider.Value):0}";
         RadiusBox.Text = $"{Math.Round(RadiusSlider.Value):0}";
@@ -192,7 +197,9 @@ public partial class GlobalSettingsWindow : Window
 
         double radius = RoundedCheck.IsChecked == true ? RadiusSlider.Value : 0;
         PreviewBorder.Background = MakeBrush(hex);
-        PreviewBorder.Opacity = Math.Max(OpacitySlider.Value / 100.0, 0.15);
+        // 预览块必须和真实底色同一个下限：原来写 0.15、主题里钳的是 28/255≈0.11，
+        // 拿这个小色块去和别的盒子对色会对不上
+        PreviewBorder.Opacity = Math.Max(OpacitySlider.Value / 100.0, 28 / 255.0);
         PreviewBorder.CornerRadius = new CornerRadius(radius);
 
         double r = RoundedCheck.IsChecked == true ? Math.Clamp(RadiusSlider.Value + 2, 10, 18) : 2;
@@ -376,6 +383,12 @@ public partial class GlobalSettingsWindow : Window
     private async void OnResetStorage(object sender, RoutedEventArgs e) =>
         await MigrateToAsync(_store.DefaultDataRoot);
 
+    /// <summary>
+    /// 迁移期间锁住整块内容。遮罩只挡鼠标，Enter 仍会走 IsDefault 存盘关窗、
+    /// Esc 会走 IsCancel 关窗，而迁移还在后台跑 —— 只有 IsEnabled=false 能同时挡住这两条路。
+    /// </summary>
+    private void SetBusy(bool busy) => ContentRoot.IsEnabled = !busy;
+
     private void OnCancelMigration(object sender, RoutedEventArgs e)
     {
         _migrationCts?.Cancel();
@@ -418,7 +431,11 @@ public partial class GlobalSettingsWindow : Window
         foreach (var w in hidden) w.Hide();
 
         BusyOverlay.Visibility = Visibility.Visible;
+        // 遮罩只挡鼠标：Enter 会走 IsDefault 存盘关窗、Esc 会走 IsCancel 关窗，
+        // 而迁移还在后台跑。整块内容 IsEnabled=false 才能同时挡住鼠标、Tab 与这两个键。
+        SetBusy(true);
         BusyTitle.Text = "正在迁移盒子文件…";
+        BusyBar.IsIndeterminate = true;
         BusyBar.Value = 0;
         BusyDetail.Text = "准备中…";
         BusyCancelBtn.IsEnabled = true;
@@ -427,6 +444,7 @@ public partial class GlobalSettingsWindow : Window
 
         var progress = new Progress<MigrationProgress>(p =>
         {
+            if (BusyBar.IsIndeterminate) BusyBar.IsIndeterminate = false;
             BusyBar.Value = p.Percent;
             BusyDetail.Text =
                 $"{p.DoneFiles}/{p.TotalFiles} 个文件 · " +
@@ -453,6 +471,7 @@ public partial class GlobalSettingsWindow : Window
         finally
         {
             BusyOverlay.Visibility = Visibility.Collapsed;
+            SetBusy(false);
             _migrationCts?.Dispose();
             _migrationCts = null;
         }

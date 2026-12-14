@@ -83,7 +83,11 @@ public partial class UpdateWindow : Window
         StatusText.Text = "正在检查更新…";
         DetailText.Text = "正在从 GitHub 获取最新版本信息…";
         NotesPanel.Visibility = Visibility.Collapsed;
-        ProgressPanel.Visibility = Visibility.Collapsed;
+        // 检查最长要等 25 秒（网络超时）。原来这段时间只有两行静态文字，
+        // 界面看起来是死的 —— 起一条不定态光带，至少在动。
+        ProgressPanel.Visibility = Visibility.Visible;
+        UpdateBar.IsIndeterminate = true;
+        ProgressText.Text = "通常 1～3 秒，最长等待 25 秒。";
 
         _cts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         try
@@ -135,6 +139,7 @@ public partial class UpdateWindow : Window
         StatusText.Text = $"正在下载 {info.Version}…";
         DetailText.Text = "下载过程中可以随时取消，已下载的部分不会留下残余文件。";
         ProgressPanel.Visibility = Visibility.Visible;
+        UpdateBar.IsIndeterminate = false;
         UpdateBar.Value = 0;
         ProgressText.Text = info.Size > 0 ? $"0%  ·  {FormatSize(info.Size)}" : "0%";
 

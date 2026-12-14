@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="导入备份"
         Icon="{DynamicResource AppIcon}"
-        Width="500"
+        Width="480"
         SizeToContent="Height"
         WindowStyle="None"
         AllowsTransparency="True"
@@ -12,13 +12,15 @@
         ShowInTaskbar="False"
         WindowStartupLocation="CenterScreen"
         FontFamily="Microsoft YaHei UI"
-        FontSize="13">
+        FontSize="13"
+        TextOptions.TextFormattingMode="Display"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
     <Grid Margin="24">
         <Border x:Name="ShadowCaster" CornerRadius="14"
-                Background="{DynamicResource Theme.ShadowFill}">
-            <Border.Effect>
-                <DropShadowEffect BlurRadius="18" ShadowDepth="3" Opacity="0.45"/>
-            </Border.Effect>
+                Background="{DynamicResource Theme.ShadowFill}"
+                Effect="{StaticResource DialogShadow}">
+
         </Border>
 
         <Border x:Name="ChromeBorder"
@@ -32,11 +34,6 @@
                     <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
 
-                <Rectangle Grid.RowSpan="2" Height="2" VerticalAlignment="Top"
-                           Margin="10,0,10,0" RadiusX="1" RadiusY="1"
-                           Fill="{DynamicResource Theme.Accent}"
-                           IsHitTestVisible="False"/>
-
                 <Border x:Name="TitleBar" Grid.Row="0"
                         Background="{DynamicResource Theme.TitleBar}" CornerRadius="13,13,0,0"
                         MouseLeftButtonDown="OnTitleBarMouseDown">
@@ -48,23 +45,9 @@
                             <TextBlock Text="导入备份" Foreground="{DynamicResource Theme.Text}"
                                        FontWeight="SemiBold" Margin="8,0,0,0" VerticalAlignment="Center"/>
                         </StackPanel>
-                        <Button Width="30" Height="30" HorizontalAlignment="Right" VerticalAlignment="Center"
-                                Margin="0,0,8,0" Click="OnCancel" Cursor="Hand" ToolTip="关闭">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border x:Name="Bd" Background="Transparent" CornerRadius="6">
-                                        <Path Data="M 0,0 L 9,9 M 9,0 L 0,9"
-                                              Stroke="{DynamicResource Theme.Icon}" StrokeThickness="1.4"
-                                              HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <ControlTemplate.Triggers>
-                                        <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Theme.Danger}"/>
-                                        </Trigger>
-                                    </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                            </Button.Template>
-                        </Button>
+                        <Button Style="{StaticResource DialogCloseButton}"
+                                HorizontalAlignment="Right" VerticalAlignment="Center"
+                                Margin="0,0,8,0" Click="OnCancel"/>
                     </Grid>
                 </Border>
 

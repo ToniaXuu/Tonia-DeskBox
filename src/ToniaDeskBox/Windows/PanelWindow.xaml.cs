@@ -127,6 +127,7 @@ public partial class PanelWindow : Window
     private readonly TaskCompletionSource<bool> _introGate = new();
     private bool _introAnimating;
     private DispatcherTimer? _closeGuard;
+    private DispatcherTimer? _footerTimer;
 
     /// <summary>
     /// 面板是否跟盒子一起待在**桌面层**（壁纸之上、普通窗口之下）。
@@ -152,6 +153,10 @@ public partial class PanelWindow : Window
 
         PanelTitle.Text = box.Name;
         ApplyTheme();
+        // 卡级 hover：底色换笔刷、不做时间插值（描边只服务于拖拽悬停与格子选中）。
+        // 盒子有 hover 而面板没有，鼠标从盒子移进面板时「我正指着它」就凭空消失了。
+        Root.MouseEnter += (_, _) => ApplyRootHover(true);
+        Root.MouseLeave += (_, _) => ApplyRootHover(false);
         Owner = owner;
         // 首次绑定不做条目逐个淡入：此刻整个面板正在缩放展开，
         // 两套动画叠在一起会互相削弱——系统面板是内容跟着容器一起放大，
@@ -313,9 +318,14 @@ public partial class PanelWindow : Window
         // 被压住时抬到全不透明：两层半透明叠在一起，谁的字都读不清
         _theme.Update(_box, _opaqueForOverlap ? 1.0 : 0);
 
-        double r = _box.Rounded ? Math.Clamp(_box.CornerSize + 2, 10, 18) : 2;
+        // 下限取 2 而不是 10：盒子圆角设到 0 时，面板不该还留着一个 10 的圆角。
+        double r = _box.Rounded ? Math.Clamp(_box.CornerSize + 2, 2, 18) : 2;
         Root.CornerRadius = new CornerRadius(r);
         ShadowCaster.CornerRadius = new CornerRadius(r);
+
+        // 底色跟着重算：Root.Background 在 hover 时被赋过具体笔刷（那是本地值，
+        // 会盖掉 XAML 里的 DynamicResource），换主题必须在这里补回来。
+        Root.Background = _theme.BrushOf(Root.IsMouseOver ? ThemeKeys.SurfaceHover : ThemeKeys.Surface);
 
         // 圆角变了，箭头能贴的范围也跟着变；构造期还没布局，跳过
         if (IsLoaded) UpdatePlacement();
@@ -323,6 +333,13 @@ public partial class PanelWindow : Window
 
     /// <summary>盒子设置改动后让已打开的面板跟随刷新（底色 / 圆角 / 前景对比色）。</summary>
     public void RefreshTheme() => ApplyTheme();
+
+    /// <summary>面板根 hover：只换底色，不动描边（描边归拖拽悬停与格子选中用）。</summary>
+    private void ApplyRootHover(bool hover)
+    {
+        if (!IsLoaded) return;
+        Root.Background = _theme.BrushOf(hover ? ThemeKeys.SurfaceHover : ThemeKeys.Surface);
+    }
 
     // 失焦 / Esc / × / 点盒子切换可能在关闭过程中再次触发关闭；
     // WPF 在 Closing 期间再调 Close() 会抛 InvalidOperationException（会弹全局错误框）。
@@ -757,6 +774,10 @@ public partial class PanelWindow : Window
         }
 
         // 自己搬自己：watcher 收到的事件不该反过来重建列表
+        int moved = 0;
+        var skipped = new List<string>();
+        var failed = new List<string>();
+
         using (_owner.SuppressWatcher())
         {
             foreach (var src in paths)
@@ -764,9 +785,11 @@ public partial class PanelWindow : Window
                 var name = Path.GetFileName(src);
                 if (string.IsNullOrEmpty(name)) continue;
                 var target = Path.Combine(dir, name);
-                if (FileMover.ExistsConflict(target)) continue;
-                try { FileMover.MoveTo(src, target); }
-                catch { }
+                // 同名跳过不能静默：面板里拖 5 个、2 个被跳过时条数没变，
+                // 用户看不到任何解释会以为文件丢了。收集起来最后汇总一次。
+                if (FileMover.ExistsConflict(target)) { skipped.Add(name); continue; }
+                try { FileMover.MoveTo(src, target); moved++; }
+                catch (Exception ex) { failed.Add($"{name}（{ex.Message}）"); }
             }
         }
         _store.Save(_config);
@@ -774,6 +797,35 @@ public partial class PanelWindow : Window
         // 拖入后条数变了，这条必须无条件刷
         _owner.RefreshBadge();
         e.Handled = true;
+
+        if (skipped.Count > 0 || failed.Count > 0)
+        {
+            var parts = new List<string>();
+            if (skipped.Count > 0)
+                parts.Add($"以下 {skipped.Count} 项因同名已跳过，原文件仍在原位：\n{string.Join("\n", skipped.Take(8))}");
+            if (failed.Count > 0)
+                parts.Add($"以下 {failed.Count} 项移动失败，原文件仍在原位：\n{string.Join("\n", failed.Take(8))}");
+            ShowMsg(string.Join("\n\n", parts));
+        }
+        else if (moved > 0)
+        {
+            ShowFooterFlash($"已收纳 {moved} 项");
+        }
+    }
+
+    /// <summary>底部提示行闪一句结果，2.5 秒后由 ApplyDropVisual 恢复原文案。</summary>
+    private void ShowFooterFlash(string text)
+    {
+        FooterHint.Text = text;
+        FooterHint.Foreground = _theme.BrushOf(ThemeKeys.Accent);
+        _footerTimer?.Stop();
+        _footerTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.5) };
+        _footerTimer.Tick += (_, _) =>
+        {
+            _footerTimer?.Stop();
+            ApplyDropVisual(false);
+        };
+        _footerTimer.Start();
     }
 
     private void OnCloseClick(object sender, RoutedEventArgs e) => ClosePanel();
@@ -1285,6 +1337,53 @@ public partial class PanelWindow : Window
             foreach (var i in _items) i.IsSelected = true;
             e.Handled = true;
         }
+        else if (HandleGridKey(e.Key))
+        {
+            e.Handled = true;
+        }
+    }
+
+    /// <summary>
+    /// 网格的方向键 / Enter / Delete。
+    /// 之前面板除了 Esc / Ctrl+F / Ctrl+A 之外完全不认键盘，选中、打开、放回桌面只能靠鼠标。
+    /// </summary>
+    private bool HandleGridKey(Key key)
+    {
+        if (_items.Count == 0) return false;
+        if (key is not (Key.Left or Key.Right or Key.Up or Key.Down or Key.Enter or Key.Delete))
+            return false;
+
+        var current = _items.FirstOrDefault(i => i.IsSelected);
+        int cols = ColumnsFor(_items.Count);
+        int index = current is null ? 0 : _items.IndexOf(current);
+
+        switch (key)
+        {
+            case Key.Left:
+                index = Math.Max(0, index - 1);
+                break;
+            case Key.Right:
+                index = Math.Min(_items.Count - 1, index + 1);
+                break;
+            case Key.Up:
+                index = Math.Max(0, index - cols);
+                break;
+            case Key.Down:
+                index = Math.Min(_items.Count - 1, index + cols);
+                break;
+            case Key.Enter:
+                if (current is not null) ShortcutService.Open(current.FilePath);
+                else _items[0].IsSelected = true;
+                return true;
+            case Key.Delete:
+                if (current is not null) MoveBackToDesktop(SelectedItems());
+                return true;
+        }
+
+        // Ctrl + 方向键 = 加选；否则单选
+        if (!Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) ClearSelection();
+        if (index >= 0 && index < _items.Count) _items[index].IsSelected = true;
+        return true;
     }
 
     private void OnPanelDeactivated(object? sender, EventArgs e)

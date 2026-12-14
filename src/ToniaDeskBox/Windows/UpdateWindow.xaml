@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="检查更新"
         Icon="{DynamicResource AppIcon}"
-        Width="486"
+        Width="480"
         SizeToContent="Height"
         WindowStyle="None"
         AllowsTransparency="True"
@@ -12,14 +12,16 @@
         ShowInTaskbar="False"
         WindowStartupLocation="CenterScreen"
         FontFamily="Microsoft YaHei UI"
-        FontSize="13">
+        FontSize="13"
+        TextOptions.TextFormattingMode="Display"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
     <!-- 与其它窗口共用 Theme.* 笔刷，不在这里硬编码任何前景色 -->
     <Grid Margin="24">
         <Border x:Name="ShadowCaster" CornerRadius="14"
-                Background="{DynamicResource Theme.ShadowFill}">
-            <Border.Effect>
-                <DropShadowEffect BlurRadius="18" ShadowDepth="3" Opacity="0.45"/>
-            </Border.Effect>
+                Background="{DynamicResource Theme.ShadowFill}"
+                Effect="{StaticResource DialogShadow}">
+
         </Border>
 
         <Border Background="{DynamicResource Theme.Surface}"
@@ -32,11 +34,6 @@
                     <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
 
-                <Rectangle Grid.RowSpan="2" Height="2" VerticalAlignment="Top"
-                           Margin="10,0,10,0" RadiusX="1" RadiusY="1"
-                           Fill="{DynamicResource Theme.Accent}"
-                           IsHitTestVisible="False"/>
-
                 <Border Grid.Row="0" Background="{DynamicResource Theme.TitleBar}"
                         CornerRadius="13,13,0,0" MouseLeftButtonDown="OnTitleBarMouseDown">
                     <Grid Height="42">
@@ -47,23 +44,9 @@
                             <TextBlock Text="检查更新" Foreground="{DynamicResource Theme.Text}"
                                        FontWeight="SemiBold" Margin="8,0,0,0" VerticalAlignment="Center"/>
                         </StackPanel>
-                        <Button Width="30" Height="30" HorizontalAlignment="Right" VerticalAlignment="Center"
-                                Margin="0,0,8,0" Click="OnClose" Cursor="Hand" ToolTip="关闭">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border x:Name="Bd" Background="Transparent" CornerRadius="6">
-                                        <Path Data="M 0,0 L 9,9 M 9,0 L 0,9"
-                                              Stroke="{DynamicResource Theme.Icon}" StrokeThickness="1.4"
-                                              HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <ControlTemplate.Triggers>
-                                        <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Theme.Danger}"/>
-                                        </Trigger>
-                                    </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                            </Button.Template>
-                        </Button>
+                        <Button Style="{StaticResource DialogCloseButton}"
+                                HorizontalAlignment="Right" VerticalAlignment="Center"
+                                Margin="0,0,8,0" Click="OnClose"/>
                     </Grid>
                 </Border>
 
@@ -76,16 +59,16 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <TextBlock x:Name="StatusText" Text="正在检查更新…"
-                                   FontSize="14.5" FontWeight="SemiBold"
+                                   FontSize="15" FontWeight="SemiBold"
                                    Foreground="{DynamicResource Theme.Text}"
                                    TextWrapping="Wrap" VerticalAlignment="Center"/>
                         <TextBlock x:Name="VersionText" Grid.Column="1" Margin="14,0,0,0"
-                                   FontSize="11.5" Foreground="{DynamicResource Theme.TextMuted}"
+                                   FontSize="12" Foreground="{DynamicResource Theme.TextMuted}"
                                    VerticalAlignment="Center"/>
                     </Grid>
 
                     <TextBlock x:Name="DetailText" Text="正在从 GitHub 获取最新版本信息…"
-                               FontSize="11.5" TextWrapping="Wrap" LineHeight="18"
+                               FontSize="12" TextWrapping="Wrap" LineHeight="18"
                                Foreground="{DynamicResource Theme.TextSecondary}"
                                Margin="0,0,0,14"/>
 
@@ -104,19 +87,7 @@
 
                     <!-- 下载进度 -->
                     <StackPanel x:Name="ProgressPanel" Visibility="Collapsed" Margin="0,0,0,14">
-                        <ProgressBar x:Name="UpdateBar" Height="6" Minimum="0" Maximum="100" Value="0"
-                                     BorderThickness="0" Background="Transparent">
-                            <ProgressBar.Template>
-                                <ControlTemplate TargetType="ProgressBar">
-                                    <Grid>
-                                        <Border Background="{DynamicResource Theme.FillStrong}" CornerRadius="3"/>
-                                        <Border x:Name="PART_Track"/>
-                                        <Border x:Name="PART_Indicator" HorizontalAlignment="Left"
-                                                Background="{DynamicResource Theme.Accent}" CornerRadius="3"/>
-                                    </Grid>
-                                </ControlTemplate>
-                            </ProgressBar.Template>
-                        </ProgressBar>
+                        <ProgressBar x:Name="UpdateBar" Minimum="0" Maximum="100" Value="0" Style="{StaticResource ModernProgress}"/>
                         <TextBlock x:Name="ProgressText" FontSize="11" Margin="0,8,0,0"
                                    Foreground="{DynamicResource Theme.TextMuted}" TextWrapping="Wrap"/>
                     </StackPanel>

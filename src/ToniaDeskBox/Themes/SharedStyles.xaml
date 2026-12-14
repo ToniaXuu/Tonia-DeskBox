@@ -8,6 +8,55 @@
     <!-- 资源字典在 Themes/ 子目录下，必须用程序集绝对 pack URI，相对路径会解析成 themes/assets/... -->
     <BitmapImage x:Key="AppIcon" UriSource="/ToniaDeskBox;component/Assets/app-light.ico"/>
 
+    <!-- ============ 投影：三档浮层高度，全应用只认这三个 ============
+         DropShadowEffect 的代价是「该子树先栅格化成中间位图再模糊」，与实例是否共享无关，
+         所以共享的唯一目的是消灭第二套参数，不是提速。被 Seal 冻结正合适。 -->
+    <DropShadowEffect x:Key="MenuShadow" BlurRadius="16" ShadowDepth="4" Direction="270" Opacity="0.4"/>
+    <DropShadowEffect x:Key="DialogShadow" BlurRadius="18" ShadowDepth="4" Direction="270" Opacity="0.5"/>
+
+    <!-- ============ 几何：图标只在这里定义一次 ============
+         Geometry 是 Freezable，Seal 后所有 Path 共享一份、不 clone，不需要 x:Shared。
+         引用必须用 StaticResource（几何不含主题色），且与本文件同属一个字典才能解析。 -->
+    <PathGeometry x:Key="Icon.Close" Figures="M 2,2 L 14,14 M 14,2 L 2,14"/>
+    <PathGeometry x:Key="Icon.Search" Figures="M 7,1.2 A 5.8,5.8 0 1 1 6.99,1.21 M 11.2,11.2 L 15,15"/>
+    <PathGeometry x:Key="Icon.More" Figures="M 3,8 L 5,8 M 7,8 L 9,8 M 11,8 L 13,8"/>
+    <PathGeometry x:Key="Icon.Check" Figures="M 3.2,8.4 L 6.6,11.8 L 12.8,4.6"/>
+    <PathGeometry x:Key="Icon.Plus" Figures="M 8,3 L 8,13 M 3,8 L 13,8"/>
+    <PathGeometry x:Key="Icon.Folder" Figures="M 2,7 L 8,1 L 17,1 L 23,7 L 23,27 L 2,27 Z"/>
+
+    <!-- ============ 窗口标题栏关闭按钮：7 个对话框共用 ============
+         hover 底色是警示红，叉必须同时转白 —— 否则浅色主题下 80% 黑叠在 #E81123 上只有 3.2:1。 -->
+    <Style x:Key="DialogCloseButton" TargetType="Button">
+        <Setter Property="Width" Value="30"/>
+        <Setter Property="Height" Value="30"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Foreground" Value="{DynamicResource Theme.Icon}"/>
+        <Setter Property="ToolTip" Value="关闭"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="Bd" Background="Transparent" CornerRadius="6">
+                        <Path Data="{StaticResource Icon.Close}"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              StrokeThickness="1.5"
+                              StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                              Width="14" Height="14" Stretch="Uniform"
+                              HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Theme.Danger}"/>
+                            <Setter Property="Foreground" Value="{DynamicResource Theme.OnAccent}"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Theme.Danger}"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
     <!-- 设置窗口共享控件样式（盒子设置 / 全局盒子设置） -->
     <Style x:Key="ModernSlider" TargetType="Slider">
         <Setter Property="Foreground" Value="{DynamicResource Theme.Accent}"/>
@@ -94,7 +143,9 @@
     </Style>
 
     <Style x:Key="ModernTextBox" TargetType="TextBox">
-        <Setter Property="Background" Value="{DynamicResource Theme.Fill}"/>
+        <!-- 输入框用「凹下去」的 FillSunken：浅色主题下纯白、与卡片底分开，
+             否则 8% 的 Fill 既当输入框底又当卡片底，只能靠 1px 描边成立 -->
+        <Setter Property="Background" Value="{DynamicResource Theme.FillSunken}"/>
         <Setter Property="Foreground" Value="{DynamicResource Theme.Text}"/>
         <Setter Property="CaretBrush" Value="{DynamicResource Theme.Text}"/>
         <Setter Property="BorderBrush" Value="{DynamicResource Theme.Border}"/>
@@ -129,7 +180,7 @@
         <Setter Property="Width" Value="62"/>
         <Setter Property="Height" Value="28"/>
         <Setter Property="Padding" Value="4,2"/>
-        <Setter Property="FontSize" Value="12.5"/>
+        <Setter Property="FontSize" Value="12"/>
         <Setter Property="TextAlignment" Value="Center"/>
         <Setter Property="VerticalContentAlignment" Value="Center"/>
     </Style>
@@ -222,6 +273,16 @@
                         </Trigger>
                         <Trigger Property="IsPressed" Value="True">
                             <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Theme.AccentPressed}"/>
+                        </Trigger>
+                        <!-- 禁用态：换语义不降透明度。
+                             Opacity=0.4 会把白字压到 1.7:1（比不做禁用态更糟）；
+                             加描边对比只有 1.25:1、圆角弧段还会被抗锯齿成虚边。
+                             必须排在 IsMouseOver / IsPressed 之后：禁用元素的 IsMouseOver 仍为 true。 -->
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Theme.FillStrong}"/>
+                            <Setter Property="Foreground" Value="{DynamicResource Theme.TextMuted}"/>
+                            <Setter Property="FontWeight" Value="SemiBold"/>
+                            <Setter Property="Cursor" Value="Arrow"/>
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -328,13 +389,19 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="ContextMenu">
-                    <Border Background="{DynamicResource Theme.SurfaceSolid}"
-                            BorderBrush="{DynamicResource Theme.Border}"
-                            BorderThickness="1"
-                            CornerRadius="10"
-                            Padding="4">
-                        <StackPanel IsItemsHost="True"/>
-                    </Border>
+                    <!-- 一级菜单也要投影：否则落在半透明卡片上和卡片糊在一起，
+                         而一展开子菜单、二级浮起来一级是平的，像两次实现拼的。
+                         外层 Grid 的 10px 留白是给投影的渲染空间，否则会被 Popup 裁掉。 -->
+                    <Grid Margin="0,0,10,10">
+                        <Border Background="{DynamicResource Theme.SurfaceSolid}"
+                                BorderBrush="{DynamicResource Theme.Border}"
+                                BorderThickness="1"
+                                CornerRadius="10"
+                                Padding="4"
+                                Effect="{StaticResource MenuShadow}">
+                            <StackPanel IsItemsHost="True"/>
+                        </Border>
+                    </Grid>
                 </ControlTemplate>
             </Setter.Value>
         </Setter>
@@ -457,6 +524,102 @@
                             Padding="9,5">
                         <ContentPresenter/>
                     </Border>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <!-- ============ 进度条：按场景分两份，不是按口径统一 ============
+         自定义模板拿不到 WPF 自带的不定态动画（类只负责把 PART_Indicator 设成满宽），
+         所以必须自己给 PART_GlowRect / 脉冲。PART_Track 必须存在且撑满，类拿它的 ActualWidth 当分母；
+         PART_Indicator 必须左对齐且模板里不许写 Width（每回合会被覆写）。 -->
+
+    <!-- 内容面：轨道用 FillStrong（浅色 21% / 深色 22%，6px 细轨上 Fill 的 8% 根本看不见）。
+         不定态用脉冲而不是光带：内容面跨深浅两套主题，白色光带在浅色主题上不可见，
+         而 Accent 脉冲与主题无关、且不依赖轨道宽度。 -->
+    <Style x:Key="ModernProgress" TargetType="ProgressBar">
+        <Setter Property="Height" Value="6"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ProgressBar">
+                    <Grid ClipToBounds="True">
+                        <Border Background="{DynamicResource Theme.FillStrong}" CornerRadius="3"/>
+                        <Border x:Name="PART_Track"/>
+                        <Border x:Name="PART_Indicator" HorizontalAlignment="Left"
+                                Background="{DynamicResource Theme.Accent}" CornerRadius="3"/>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsIndeterminate" Value="True">
+                            <Setter TargetName="PART_Indicator" Property="Visibility" Value="Collapsed"/>
+                            <Trigger.EnterActions>
+                                <BeginStoryboard x:Name="PulseStoryboard">
+                                    <Storyboard RepeatBehavior="Forever" AutoReverse="True">
+                                        <DoubleAnimation Storyboard.TargetName="PART_Track"
+                                                         Storyboard.TargetProperty="Opacity"
+                                                         From="0.3" To="1" Duration="0:0:0.8">
+                                            <DoubleAnimation.EasingFunction>
+                                                <SineEase EasingMode="EaseInOut"/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.EnterActions>
+                            <Trigger.ExitActions>
+                                <StopStoryboard BeginStoryboardName="PulseStoryboard"/>
+                            </Trigger.ExitActions>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- 遮罩面：轨道固定 #33FFFFFF（压在 #D9000000 上），不定态用相对坐标渐变光带 —— 
+         位移不写绝对值，带宽恒为轨道 34%，与窗口宽度无关。 -->
+    <Style x:Key="ModernProgressOnOverlay" TargetType="ProgressBar">
+        <Setter Property="Height" Value="6"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ProgressBar">
+                    <Grid ClipToBounds="True">
+                        <Border Background="#33FFFFFF" CornerRadius="3"/>
+                        <Border x:Name="PART_Track"/>
+                        <Border x:Name="PART_Indicator" HorizontalAlignment="Left"
+                                Background="{DynamicResource Theme.Accent}" CornerRadius="3"/>
+                        <Border x:Name="PART_GlowRect" Opacity="0" IsHitTestVisible="False">
+                            <Border.Background>
+                                <LinearGradientBrush StartPoint="-0.34,0.5" EndPoint="0,0.5"
+                                                     MappingMode="RelativeToBoundingBox">
+                                    <GradientStop Color="#00FFFFFF" Offset="0"/>
+                                    <GradientStop Color="#CCFFFFFF" Offset="1"/>
+                                </LinearGradientBrush>
+                            </Border.Background>
+                        </Border>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsIndeterminate" Value="True">
+                            <Setter TargetName="PART_Indicator" Property="Visibility" Value="Collapsed"/>
+                            <Setter TargetName="PART_GlowRect" Property="Opacity" Value="0.85"/>
+                            <Trigger.EnterActions>
+                                <BeginStoryboard x:Name="GlowStoryboard">
+                                    <Storyboard RepeatBehavior="Forever">
+                                        <PointAnimation Storyboard.TargetName="PART_GlowRect"
+                                                        Storyboard.TargetProperty="(Border.Background).(LinearGradientBrush.StartPoint)"
+                                                        From="-0.34,0.5" To="1,0.5" Duration="0:0:1.15"/>
+                                        <PointAnimation Storyboard.TargetName="PART_GlowRect"
+                                                        Storyboard.TargetProperty="(Border.Background).(LinearGradientBrush.EndPoint)"
+                                                        From="0,0.5" To="1.34,0.5" Duration="0:0:1.15"/>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.EnterActions>
+                            <Trigger.ExitActions>
+                                <StopStoryboard BeginStoryboardName="GlowStoryboard"/>
+                            </Trigger.ExitActions>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
                 </ControlTemplate>
             </Setter.Value>
         </Setter>

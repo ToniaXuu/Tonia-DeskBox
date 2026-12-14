@@ -27,6 +27,9 @@ public static class ThemeKeys
     public const string Fill = "Theme.Fill";
     public const string FillHover = "Theme.FillHover";
     public const string FillStrong = "Theme.FillStrong";
+    /// <summary>「凹下去」的表面：输入框、搜索栏。浅色主题下是纯白，与卡片底的一层墨分开，
+    /// 否则输入框只能靠 1px 描边成立。</summary>
+    public const string FillSunken = "Theme.FillSunken";
     public const string Divider = "Theme.Divider";
     public const string TitleBar = "Theme.TitleBar";
     public const string Accent = "Theme.Accent";
@@ -60,7 +63,7 @@ public sealed class AppearanceTheme
     {
         ThemeKeys.SurfaceSolid, ThemeKeys.ShadowFill,
         ThemeKeys.Text, ThemeKeys.TextSecondary, ThemeKeys.TextMuted, ThemeKeys.TextDisabled,
-        ThemeKeys.Icon, ThemeKeys.Fill, ThemeKeys.FillHover, ThemeKeys.FillStrong,
+        ThemeKeys.Icon, ThemeKeys.Fill, ThemeKeys.FillHover, ThemeKeys.FillStrong, ThemeKeys.FillSunken,
         ThemeKeys.Divider, ThemeKeys.TitleBar,
         ThemeKeys.Accent, ThemeKeys.Action, ThemeKeys.AccentHover, ThemeKeys.AccentPressed,
         ThemeKeys.AccentBadge, ThemeKeys.OnAccent, ThemeKeys.Danger, ThemeKeys.Ring,
@@ -122,7 +125,11 @@ public sealed class AppearanceTheme
         double minAlpha = 0, Window? owner = null)
     {
         var theme = Attach(menu);
-        theme.Update(box, minAlpha);
+        // 菜单不透明度是独立设置：直接用它自己的值，不再与盒子取 max。
+        // 取 max 的话，滑杆在「盒子透明度以下」的整段都是死区——
+        // 盒子默认 0.85、菜单默认 0.96，滑杆拖到 30% 也毫无变化。
+        theme.Update(ThemeService.ResolveColor(box.BackColor),
+            minAlpha > 0 ? minAlpha : box.Opacity, box.Name);
         WatchMenuOverlap(menu, box, minAlpha, owner);
         return theme;
     }
@@ -244,9 +251,13 @@ public sealed class AppearanceTheme
         SetSolid(ThemeKeys.TextMuted, IsLight ? Ink(0x96) : Wht(0x8C));
         SetSolid(ThemeKeys.TextDisabled, IsLight ? Ink(0x60) : Wht(0x59));
         SetSolid(ThemeKeys.Icon, IsLight ? Ink(0xCC) : Wht(0xCC));
-        SetSolid(ThemeKeys.Fill, IsLight ? Ink(0x14) : Wht(0x14));
-        SetSolid(ThemeKeys.FillHover, IsLight ? Ink(0x24) : Wht(0x28));
-        SetSolid(ThemeKeys.FillStrong, IsLight ? Ink(0x36) : Wht(0x38));
+        // 浅色主题的墨色档位整体抬一档：原来 Fill 与底色只差 1.17:1、Fill 与 FillHover 只差 1.14:1，
+        // 格子悬停和输入框悬停几乎看不出变化。深色主题不动（白墨的边际效应本来就合适）。
+        SetSolid(ThemeKeys.Fill, IsLight ? Ink(0x1A) : Wht(0x14));
+        SetSolid(ThemeKeys.FillHover, IsLight ? Ink(0x2E) : Wht(0x28));
+        SetSolid(ThemeKeys.FillStrong, IsLight ? Ink(0x40) : Wht(0x38));
+        // 输入框/搜索栏：浅色用纯白「凹下去」，与卡片底的一层墨分开
+        SetSolid(ThemeKeys.FillSunken, IsLight ? Color.FromRgb(0xFF, 0xFF, 0xFF) : Wht(0x14));
         SetSolid(ThemeKeys.Divider, IsLight ? Ink(0x20) : Wht(0x22));
         SetSolid(ThemeKeys.TitleBar, IsLight ? Ink(0x0D) : Wht(0x14));
         SetSolid(ThemeKeys.ScrollThumb, IsLight ? Ink(0x59) : Wht(0x42));
@@ -256,11 +267,13 @@ public sealed class AppearanceTheme
         SetSolid(ThemeKeys.OnAccent, Wht(0xFF));
 
         SetSolid(ThemeKeys.Accent, AccentColor);
-        // 按钮/勾选框这类要放白字的元素用压暗一档的分类色，避免浅色分类色上的白字读不清
-        var action = Darken(AccentColor, 0.68);
+        // 按钮/勾选框这类要放白字的元素用压暗一档的分类色。系数取 0.60 而不是 0.68：
+        // 0.68 时 6 个分类色里有 3 个白字对比不足 4.5:1（绿只有 3.8），0.60 才能全部 ≥4.7:1。
+        var action = Darken(AccentColor, 0.60);
         SetSolid(ThemeKeys.Action, action);
-        SetSolid(ThemeKeys.AccentHover, Lift(action, 16));
-        SetSolid(ThemeKeys.AccentPressed, Lift(action, -16));
+        // 悬停/按下同向压暗：原来 hover 用 Lift(+16) 提亮，等于把鼠标停留时最该看清的标签往下推
+        SetSolid(ThemeKeys.AccentHover, Lift(action, -12));
+        SetSolid(ThemeKeys.AccentPressed, Lift(action, -24));
         // 浅色底上胶囊要压暗分类色，白字才读得清
         SetSolid(ThemeKeys.AccentBadge, IsLight
             ? Color.FromArgb(0xF0,
@@ -268,7 +281,7 @@ public sealed class AppearanceTheme
             : WithAlpha(AccentColor, 0x99));
 
         SetGradient(ThemeKeys.Border,
-            IsLight ? Ink(0x40) : Wht(0x59), IsLight ? Ink(0x14) : Wht(0x14));
+            IsLight ? Ink(0x59) : Wht(0x59), IsLight ? Ink(0x14) : Wht(0x14));
         SetGradient(ThemeKeys.BorderHover,
             IsLight ? Ink(0x99) : Wht(0xB3), IsLight ? Ink(0x40) : Wht(0x40));
         SetGradient(ThemeKeys.BorderDrop,

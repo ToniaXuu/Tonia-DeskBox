@@ -57,6 +57,9 @@ public partial class TidyPreviewWindow : Window
         Action<IReadOnlyList<BoxArea>>? preparePlacement = null)
     {
         InitializeComponent();
+        // 768p / 150% 缩放的工作区放不下整窗，MaxHeight 只裁内容不出滚动条，
+        // 主按钮会落到屏幕外且滚不到 —— 上限跟着工作区走，剩下的交给外层 ScrollViewer
+        MaxHeight = Math.Max(360, SystemParameters.WorkArea.Height - 80);
         _groups = groups;
         _store = store;
         _config = config;
@@ -315,6 +318,8 @@ public partial class TidyPreviewWindow : Window
         CancelBtn.IsEnabled = false;
         BusyOverlay.Visibility = Visibility.Visible;
         BusyTitle.Text = "正在整理…";
+        // 统计/准备阶段没有分母：先起不定态，拿到总数再切回确定态
+        BusyBar.IsIndeterminate = true;
         BusyBar.Value = 0;
         BusyDetail.Text = "准备中…";
 
@@ -353,6 +358,7 @@ public partial class TidyPreviewWindow : Window
         var token = _cts.Token;
         var progress = new Progress<TidyProgress>(p =>
         {
+            if (BusyBar.IsIndeterminate) BusyBar.IsIndeterminate = false;
             BusyBar.Value = p.Percent;
             BusyDetail.Text = $"{p.Done}/{p.Total} · {p.Current}";
         });
@@ -373,6 +379,8 @@ public partial class TidyPreviewWindow : Window
         if (BackupCheck.IsChecked == true)
         {
             BusyTitle.Text = "正在备份…";
+            // 统计/准备阶段没有分母：先起不定态，拿到总数再切回确定态
+            BusyBar.IsIndeterminate = true;
             BusyBar.Value = 0;
             BusyDetail.Text = "准备备份…";
             var sources = moves.Select(m => m.Source).ToList();
@@ -407,6 +415,8 @@ public partial class TidyPreviewWindow : Window
 
         // ---- 2. 搬运 ----
         BusyTitle.Text = "正在整理…";
+        // 统计/准备阶段没有分母：先起不定态，拿到总数再切回确定态
+        BusyBar.IsIndeterminate = true;
         BusyBar.Value = 0;
 
         TidyResult result;

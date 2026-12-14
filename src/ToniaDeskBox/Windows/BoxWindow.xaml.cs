@@ -837,8 +837,12 @@ public partial class BoxWindow : Window
         {
             PreviewHost.Visibility = Visibility.Collapsed;
             PreviewHint.Visibility = Visibility.Collapsed;
+            // 内容模式下没有「松开即可收纳」那一行，改成给整块网格盖一层提示，
+            // 否则拖入的唯一反馈就是描边变色，很容易被图标淹没
+            ContentDropHint.Visibility = _dropActive ? Visibility.Visible : Visibility.Collapsed;
             return;
         }
+        ContentDropHint.Visibility = Visibility.Collapsed;
 
         var names = ListEntries();
 
@@ -942,7 +946,12 @@ public partial class BoxWindow : Window
         MoveIntoBox(files);
     }
 
-    private void MoveIntoBox(string[] files)
+    /// <summary>
+    /// 拖入收纳。两条硬约束：
+    /// 1) 搬运放后台线程 —— 跨卷移动是「递归复制 + 删除」，几 GB 的目录在 UI 线程上跑必然未响应；
+    /// 2) 失败不逐条弹窗 —— 拖 10 个重名文件会被连弹 10 次，改成结束时报一次汇总。
+    /// </summary>
+    private async void MoveIntoBox(string[] files)
     {
         var dir = SourceDir;
 
@@ -957,43 +966,88 @@ public partial class BoxWindow : Window
         }
 
         Directory.CreateDirectory(dir);
-        bool changed = false;
+
+        var moved = new List<string>();
+        var skipped = new List<string>();
+        var failed = new List<string>();
 
         // 自己搬自己：watcher 收到的那批事件是本次操作造成的，压住别刷
         using (_watcher.Suspend())
         {
-            foreach (var f in files)
+            SetMoveHint($"正在收纳 {files.Length} 项…");
+            try
             {
-                if (string.Equals(Path.GetDirectoryName(f), dir, StringComparison.OrdinalIgnoreCase))
-                    continue;
+                var outcome = await Task.Run(() =>
+                {
+                    var ok = new List<string>();
+                    var skip = new List<string>();
+                    var bad = new List<string>();
+                    foreach (var f in files)
+                    {
+                        if (string.Equals(Path.GetDirectoryName(f), dir, StringComparison.OrdinalIgnoreCase))
+                            continue;
 
-                var name = Path.GetFileName(f);
-                var target = Path.Combine(dir, name);
-                if (FileMover.ExistsConflict(target))
-                {
-                    MessageBox.Show(this, $"目标已存在：{name}\n已取消移动，原文件保留在原位置。",
-                        "Tonia-DeskBox", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    continue;
-                }
-                try
-                {
-                    FileMover.MoveTo(f, target);
-                    if (!Box.Order.Contains(name)) Box.Order.Add(name);
-                    changed = true;
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show(this, $"移动失败：{name}\n{ex.Message}\n原文件保留在原位置。",
-                        "Tonia-DeskBox", MessageBoxButton.OK, MessageBoxImage.Warning);
-                }
+                        var name = Path.GetFileName(f);
+                        var target = Path.Combine(dir, name);
+                        if (FileMover.ExistsConflict(target)) { skip.Add(name); continue; }
+
+                        try { FileMover.MoveTo(f, target); ok.Add(name); }
+                        catch (Exception ex) { bad.Add($"{name}（{ex.Message}）"); }
+                    }
+                    return (ok, skip, bad);
+                });
+
+                moved = outcome.ok;
+                skipped = outcome.skip;
+                failed = outcome.bad;
+            }
+            finally
+            {
+                SetMoveHint(null);
             }
         }
 
-        if (changed)
+        if (moved.Count > 0)
         {
+            foreach (var name in moved)
+                if (!Box.Order.Contains(name)) Box.Order.Add(name);
             _store.Save(_config);
             RefreshBadge();
             _panel?.RefreshItems();
         }
+
+        if (skipped.Count > 0 || failed.Count > 0) ShowMoveSummary(skipped, failed);
+    }
+
+    /// <summary>搬运动作期间在标题下方顶一行提示；传 null 恢复原状。</summary>
+    private void SetMoveHint(string? text)
+    {
+        if (text == null)
+        {
+            RefreshPreview();
+            return;
+        }
+        PreviewHost.Visibility = Visibility.Collapsed;
+        PreviewHint.Text = text;
+        PreviewHint.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>一次操作一次汇总：说清哪几项没进来、原文件还在原位。</summary>
+    private void ShowMoveSummary(List<string> skipped, List<string> failed)
+    {
+        static string Cap(List<string> items, int max)
+        {
+            var head = string.Join("\n", items.Take(max));
+            return items.Count > max ? $"{head}\n…（共 {items.Count} 项）" : head;
+        }
+
+        var parts = new List<string>();
+        if (skipped.Count > 0)
+            parts.Add($"以下 {skipped.Count} 项因同名已跳过，原文件仍在原位：\n{Cap(skipped, 8)}");
+        if (failed.Count > 0)
+            parts.Add($"以下 {failed.Count} 项移动失败，原文件仍在原位：\n{Cap(failed, 8)}");
+
+        MessageBox.Show(this, string.Join("\n\n", parts),
+            "Tonia-DeskBox", MessageBoxButton.OK, MessageBoxImage.Warning);
     }
 }

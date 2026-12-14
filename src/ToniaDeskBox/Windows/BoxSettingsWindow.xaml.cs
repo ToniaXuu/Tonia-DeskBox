@@ -259,7 +259,9 @@ public partial class BoxSettingsWindow : Window
 
         double radius = RoundedCheck.IsChecked == true ? RadiusSlider.Value : 0;
         PreviewBorder.Background = MakeBrush(hex);
-        PreviewBorder.Opacity = Math.Max(OpacitySlider.Value / 100.0, 0.15);
+        // 预览块必须和真实底色同一个下限：原来写 0.15、主题里钳的是 28/255≈0.11，
+        // 拿这个小色块去和别的盒子对色会对不上
+        PreviewBorder.Opacity = Math.Max(OpacitySlider.Value / 100.0, 28 / 255.0);
         PreviewBorder.CornerRadius = new CornerRadius(radius);
 
         // 圆角规则与展开面板一致，两个设置窗口看起来是同一个组件

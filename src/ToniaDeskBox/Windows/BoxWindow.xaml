@@ -14,6 +14,8 @@
         TextOptions.TextFormattingMode="Display"
         UseLayoutRounding="True"
         SnapsToDevicePixels="True"
+        FontFamily="Microsoft YaHei UI"
+        FontSize="13"
         SourceInitialized="OnSourceInitialized">
     <Window.Resources>
         <!-- 隐藏内容模式下直接挂在盒子上的搜索 / 更多按钮。
@@ -121,18 +123,20 @@
                 <StackPanel x:Name="BoxActions" Grid.Column="1" Orientation="Horizontal"
                             VerticalAlignment="Center" Visibility="Collapsed" Margin="10,0,0,0">
                     <Button x:Name="BoxSearchButton" Style="{StaticResource BoxIconButton}"
-                            Click="OnBoxSearchClick" ToolTip="搜索（Ctrl+F）">
-                        <Path Data="M 6.5,1.6 A 4.9,4.9 0 1 1 6.49,1.61 M 10.2,10.2 L 13.4,13.4"
+                            Click="OnBoxSearchClick" ToolTip="搜索（Ctrl+F）"
+                            AutomationProperties.Name="搜索">
+                        <Path Data="{StaticResource Icon.Search}"
                               Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
                               StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
-                              StrokeLineJoin="Round" Width="16" Height="16"/>
+                              StrokeLineJoin="Round" Width="16" Height="16" Stretch="Uniform"/>
                     </Button>
                     <Button x:Name="BoxMoreButton" Style="{StaticResource BoxIconButton}"
-                            Click="OnBoxMoreClick" ToolTip="更多（右键同菜单）">
-                        <Path Data="M 3,8 L 4.2,8 M 8,8 L 9.2,8 M 13,8 L 14.2,8"
+                            Click="OnBoxMoreClick" ToolTip="更多（右键同菜单）"
+                            AutomationProperties.Name="更多">
+                        <Path Data="{StaticResource Icon.More}"
                               Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
                               StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
-                              Width="16" Height="16"/>
+                              Width="16" Height="16" Stretch="Uniform"/>
                     </Button>
                 </StackPanel>
             </Grid>
@@ -201,12 +205,12 @@
                                         <TextBlock Text="{Binding DisplayName}"
                                                    Foreground="{DynamicResource Theme.TextSecondary}"
                                                    FontSize="11"
-                                                   LineHeight="14"
+                                                   LineHeight="16"
                                                    LineStackingStrategy="BlockLineHeight"
                                                    TextWrapping="Wrap"
                                                    TextAlignment="Center"
-                                                   Height="30"
-                                                   Margin="0,6,0,0"
+                                                   Height="32"
+                                                   Margin="2,6,2,0"
                                                    VerticalAlignment="Top"
                                                    ToolTip="{Binding DisplayName}"/>
                                     </StackPanel>
@@ -220,6 +224,18 @@
                         </ItemsControl.ItemTemplate>
                     </ItemsControl>
                 </ScrollViewer>
+
+                <!-- 拖入时的整块提示层：内容模式下没有「松开即可收纳」那一行，
+                     只靠描边变色会被 40 个图标淹没。纯装饰，不参与命中。 -->
+                <Border x:Name="ContentDropHint" Visibility="Collapsed" IsHitTestVisible="False"
+                        CornerRadius="8" BorderThickness="1"
+                        BorderBrush="{DynamicResource Theme.BorderDrop}"
+                        Background="{DynamicResource Theme.SurfaceDrop}">
+                    <TextBlock Text="松开即可收纳"
+                               HorizontalAlignment="Center" VerticalAlignment="Center"
+                               Foreground="{DynamicResource Theme.Text}" FontSize="12"
+                               FontWeight="SemiBold"/>
+                </Border>
             </Grid>
         </Border>
 
@@ -244,8 +260,29 @@
                 <Style TargetType="Thumb">
                     <Setter Property="Opacity" Value="0"/>
                     <Style.Triggers>
+                        <!-- 元素显隐用淡入（纯 Opacity、不改卡片合成 alpha）；
+                             原来只有一个 Setter 是瞬时跳变，改数字不会产生动画。 -->
                         <DataTrigger Binding="{Binding IsMouseOver, ElementName=RootBorder}" Value="True">
-                            <Setter Property="Opacity" Value="0.6"/>
+                            <DataTrigger.EnterActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetProperty="Opacity"
+                                                         To="0.6" Duration="0:0:0.12">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode="EaseOut"/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </DataTrigger.EnterActions>
+                            <DataTrigger.ExitActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetProperty="Opacity"
+                                                         To="0" Duration="0:0:0.09"/>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </DataTrigger.ExitActions>
                         </DataTrigger>
                     </Style.Triggers>
                 </Style>

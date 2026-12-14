@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="一键整理桌面"
         Icon="{DynamicResource AppIcon}"
-        Width="560"
+        Width="600"
         SizeToContent="Height"
         MaxHeight="760"
         WindowStyle="None"
@@ -13,13 +13,15 @@
         ShowInTaskbar="False"
         WindowStartupLocation="CenterScreen"
         FontFamily="Microsoft YaHei UI"
-        FontSize="13">
+        FontSize="13"
+        TextOptions.TextFormattingMode="Display"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
     <Grid Margin="24">
         <Border x:Name="ShadowCaster" CornerRadius="14"
-                Background="{DynamicResource Theme.ShadowFill}">
-            <Border.Effect>
-                <DropShadowEffect BlurRadius="18" ShadowDepth="3" Opacity="0.45"/>
-            </Border.Effect>
+                Background="{DynamicResource Theme.ShadowFill}"
+                Effect="{StaticResource DialogShadow}">
+
         </Border>
 
         <Border x:Name="ChromeBorder"
@@ -33,11 +35,6 @@
                     <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
 
-                <Rectangle Grid.RowSpan="2" Height="2" VerticalAlignment="Top"
-                           Margin="10,0,10,0" RadiusX="1" RadiusY="1"
-                           Fill="{DynamicResource Theme.Accent}"
-                           IsHitTestVisible="False"/>
-
                 <Border x:Name="TitleBar" Grid.Row="0"
                         Background="{DynamicResource Theme.TitleBar}" CornerRadius="13,13,0,0"
                         MouseLeftButtonDown="OnTitleBarMouseDown">
@@ -49,27 +46,15 @@
                             <TextBlock Text="一键整理桌面" Foreground="{DynamicResource Theme.Text}"
                                        FontWeight="SemiBold" Margin="8,0,0,0" VerticalAlignment="Center"/>
                         </StackPanel>
-                        <Button Width="30" Height="30" HorizontalAlignment="Right" VerticalAlignment="Center"
-                                Margin="0,0,8,0" Click="OnCancel" Cursor="Hand" ToolTip="关闭">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border x:Name="Bd" Background="Transparent" CornerRadius="6">
-                                        <Path Data="M 0,0 L 9,9 M 9,0 L 0,9"
-                                              Stroke="{DynamicResource Theme.Icon}" StrokeThickness="1.4"
-                                              HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <ControlTemplate.Triggers>
-                                        <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Theme.Danger}"/>
-                                        </Trigger>
-                                    </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                            </Button.Template>
-                        </Button>
+                        <Button Style="{StaticResource DialogCloseButton}"
+                                HorizontalAlignment="Right" VerticalAlignment="Center"
+                                Margin="0,0,8,0" Click="OnCancel"/>
                     </Grid>
                 </Border>
 
-                <StackPanel Grid.Row="1" Margin="20,16,20,18">
+                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"
+                              HorizontalScrollBarVisibility="Disabled">
+                <StackPanel Margin="20,16,20,18">
                     <!-- 计数会随着勾选实时变化：这是"要搬多少"的唯一确认口径 -->
                     <TextBlock x:Name="SummaryText" Foreground="{DynamicResource Theme.Text}"
                                FontWeight="SemiBold" TextWrapping="Wrap"/>
@@ -119,6 +104,7 @@
                                 Click="OnCancel"/>
                     </StackPanel>
                 </StackPanel>
+                </ScrollViewer>
 
                 <!-- 整理遮罩：搬运过程中压住整窗，防止重复点「开始整理」 -->
                 <Border x:Name="BusyOverlay" Grid.RowSpan="2" Visibility="Collapsed"
@@ -126,20 +112,7 @@
                     <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Width="340">
                         <TextBlock x:Name="BusyTitle" Text="正在整理…" HorizontalAlignment="Center"
                                    Foreground="White" FontSize="14" FontWeight="SemiBold"/>
-                        <ProgressBar x:Name="BusyBar" Height="6" Margin="0,16,0,0"
-                                     Minimum="0" Maximum="100" Value="0"
-                                     BorderThickness="0" Background="Transparent">
-                            <ProgressBar.Template>
-                                <ControlTemplate TargetType="ProgressBar">
-                                    <Grid>
-                                        <Border Background="#40FFFFFF" CornerRadius="3"/>
-                                        <Border x:Name="PART_Track"/>
-                                        <Border x:Name="PART_Indicator" HorizontalAlignment="Left"
-                                                Background="{DynamicResource Theme.Accent}" CornerRadius="3"/>
-                                    </Grid>
-                                </ControlTemplate>
-                            </ProgressBar.Template>
-                        </ProgressBar>
+                        <ProgressBar x:Name="BusyBar" Minimum="0" Maximum="100" Value="0" Style="{StaticResource ModernProgressOnOverlay}" Margin="0,16,0,0"/>
                         <TextBlock x:Name="BusyDetail" Margin="0,12,0,0" HorizontalAlignment="Center"
                                    Foreground="#D9FFFFFF" FontSize="11" TextAlignment="Center"
                                    TextWrapping="Wrap" MaxHeight="34" TextTrimming="CharacterEllipsis"/>

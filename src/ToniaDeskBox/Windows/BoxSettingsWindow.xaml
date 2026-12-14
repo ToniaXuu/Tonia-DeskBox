@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="盒子设置"
         Icon="{DynamicResource AppIcon}"
-        Width="470"
+        Width="480"
         SizeToContent="Height"
         WindowStyle="None"
         AllowsTransparency="True"
@@ -12,15 +12,17 @@
         ShowInTaskbar="False"
         WindowStartupLocation="CenterOwner"
         FontFamily="Microsoft YaHei UI"
-        FontSize="13">
+        FontSize="13"
+        TextOptions.TextFormattingMode="Display"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
     <!-- 与盒子 / 展开面板共用 Theme.* 笔刷：同一套半透明底色、描边、分类色与自动对比度前景。
          投影层与内容层拆开，避免 Effect 把文字栅格化发虚。 -->
     <Grid Margin="24">
         <Border x:Name="ShadowCaster" CornerRadius="14"
-                Background="{DynamicResource Theme.ShadowFill}">
-            <Border.Effect>
-                <DropShadowEffect BlurRadius="18" ShadowDepth="3" Opacity="0.45"/>
-            </Border.Effect>
+                Background="{DynamicResource Theme.ShadowFill}"
+                Effect="{StaticResource DialogShadow}">
+
         </Border>
 
         <Border x:Name="ChromeBorder"
@@ -33,11 +35,6 @@
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
-
-                <Rectangle Grid.RowSpan="2" Height="2" VerticalAlignment="Top"
-                           Margin="10,0,10,0" RadiusX="1" RadiusY="1"
-                           Fill="{DynamicResource Theme.Accent}"
-                           IsHitTestVisible="False"/>
 
                 <!-- 标题栏 -->
                 <Border x:Name="TitleBar" Grid.Row="0"
@@ -52,24 +49,9 @@
                                        FontWeight="SemiBold"
                                        Margin="8,0,0,0" VerticalAlignment="Center"/>
                         </StackPanel>
-                        <Button Width="30" Height="30" HorizontalAlignment="Right" VerticalAlignment="Center"
-                                Margin="0,0,8,0" Click="OnClose" Cursor="Hand"
-                                ToolTip="关闭">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border x:Name="Bd" Background="Transparent" CornerRadius="6">
-                                        <Path Data="M 0,0 L 9,9 M 9,0 L 0,9"
-                                              Stroke="{DynamicResource Theme.Icon}" StrokeThickness="1.4"
-                                              HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <ControlTemplate.Triggers>
-                                        <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Theme.Danger}"/>
-                                        </Trigger>
-                                    </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                            </Button.Template>
-                        </Button>
+                        <Button Style="{StaticResource DialogCloseButton}"
+                                HorizontalAlignment="Right" VerticalAlignment="Center"
+                                Margin="0,0,8,0" Click="OnClose"/>
                     </Grid>
                 </Border>
 
@@ -108,11 +90,12 @@
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <Slider x:Name="OpacitySlider" Minimum="0" Maximum="100" Margin="0,0,12,0"
+                        <Slider x:Name="OpacitySlider" Minimum="11" Maximum="100" Margin="0,0,12,0"
                                 Style="{StaticResource ModernSlider}" VerticalAlignment="Center"
+                                ToolTip="11% 是保证文字可读的底色下限，再低就只剩描边了"
                                 ValueChanged="OnPreviewChanged"/>
                         <TextBox x:Name="OpacityBox" Grid.Column="1" Style="{StaticResource NumberBox}"
-                                 ToolTip="范围：0～100（%）"
+                                 ToolTip="范围：11～100（%）：11% 是保证文字可读的底色下限"
                                  KeyDown="OnValueBoxKeyDown" LostFocus="OnValueBoxLostFocus"/>
                         <TextBlock Grid.Column="2" Text="%" Foreground="{DynamicResource Theme.TextSecondary}"
                                    Margin="7,0,0,0" VerticalAlignment="Center" Width="14"/>

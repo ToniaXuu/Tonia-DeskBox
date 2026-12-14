@@ -36,6 +36,7 @@ public partial class TidyRestoreWindow : Window
     public TidyRestoreWindow(TidyState state, TidyRestorePlan plan, AppConfig? config)
     {
         InitializeComponent();
+        MaxHeight = Math.Max(360, SystemParameters.WorkArea.Height - 80);
         _state = state;
         _plan = plan;
 
@@ -147,6 +148,7 @@ public partial class TidyRestoreWindow : Window
         CancelBtn.IsEnabled = false;
         BusyOverlay.Visibility = Visibility.Visible;
         BusyTitle.Text = "正在恢复…";
+        BusyBar.IsIndeterminate = true;
         BusyBar.Value = 0;
         BusyDetail.Text = "准备中…";
 
@@ -154,6 +156,7 @@ public partial class TidyRestoreWindow : Window
         var token = _cts.Token;
         var progress = new Progress<TidyProgress>(p =>
         {
+            if (BusyBar.IsIndeterminate) BusyBar.IsIndeterminate = false;
             BusyBar.Value = p.Percent;
             BusyDetail.Text = $"{p.Done}/{p.Total} · {p.Current}";
         });
@@ -171,6 +174,7 @@ public partial class TidyRestoreWindow : Window
             if (_state.LayoutCaptured && _state.Icons.Count > 0)
             {
                 BusyTitle.Text = "正在还原图标布局…";
+                BusyBar.IsIndeterminate = true;
                 BusyBar.Value = 0;
                 BusyDetail.Text = "按整理前的位置摆放…";
 
