@@ -57,8 +57,22 @@ public readonly record struct BoxArea(double X, double Y, double W, double H)
 /// </summary>
 public static class BoxPlacementService
 {
-    /// <summary>两块盒子之间至少留的缝，太贴会看成同一块。</summary>
-    public const double Gap = 12;
+    /// <summary>两块盒子之间默认留的缝（DIP/px）。太贴会看成同一块。</summary>
+    public const double DefaultGap = 12;
+
+    /// <summary>
+    /// 当前生效的盒子间距：由全局设置（AppSettings.BoxGap）驱动，范围 0–32。
+    /// 吸附、自动排列、新盒落位、冲突判定全部读这里；默认 12。
+    /// </summary>
+    public static double Gap { get; set; } = DefaultGap;
+
+    /// <summary>间距允许范围（全局设置滑杆同口径）。</summary>
+    public const double MinGap = 0;
+    public const double MaxGap = 32;
+
+    /// <summary>把任意输入钳到允许范围；NaN 回退默认值。</summary>
+    public static double NormalizeGap(double value) =>
+        double.IsNaN(value) || double.IsInfinity(value) ? DefaultGap : Math.Clamp(value, MinGap, MaxGap);
 
     /// <summary>距工作区边界的留白（盒子本身还有投影，贴边会显得被裁掉）。</summary>
     public const double EdgeMargin = 16;

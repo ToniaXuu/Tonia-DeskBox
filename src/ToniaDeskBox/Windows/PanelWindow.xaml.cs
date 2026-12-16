@@ -118,6 +118,13 @@ public partial class PanelWindow : Window
     private const double IntroShift = 6;      // 起始位移：沿远离盒子的方向预置
     private readonly ScaleTransform _scale = new(OpenScale, OpenScale);
     private readonly TranslateTransform _shift = new();
+    // 箭头三角形在 ShadowHost 坐标系里的形状（已带平移）：投影裁剪用它挖洞，
+    // 否则箭头伸出的区域垫着模糊黑影，半透明填充会比卡片暗一截、阴影轮廓也断开
+    private Geometry? _arrowHole;
+    // 轮廓一笔画需要的箭头状态：挂在哪条边、中心点（卡片坐标系）
+    private bool _arrowVisible;
+    private PointerSide _arrowSide;
+    private double _arrowX, _arrowY;
     private bool _animateOnClose;             // 只有 ClosePanel() 置位；Owner 销毁时直接关
     private bool _closeDone;
     private bool _closeAnimating;             // 收起动画已在跑，避免重复起动画
@@ -157,6 +164,8 @@ public partial class PanelWindow : Window
         // 盒子有 hover 而面板没有，鼠标从盒子移进面板时「我正指着它」就凭空消失了。
         Root.MouseEnter += (_, _) => ApplyRootHover(true);
         Root.MouseLeave += (_, _) => ApplyRootHover(false);
+        // 面板是 SizeToContent，搜索栏展开/条目增删都会改变卡片矩形，裁剪要跟着走
+        SizeChanged += (_, _) => UpdateShadowClip();
         Owner = owner;
         // 首次绑定不做条目逐个淡入：此刻整个面板正在缩放展开，
         // 两套动画叠在一起会互相削弱——系统面板是内容跟着容器一起放大，
@@ -300,7 +309,10 @@ public partial class PanelWindow : Window
             // 把它算进来会让新面板一出生就转成实心 —— 这就是"透明效果消失"的来源
             if (win is PanelWindow { IsClosing: true }) continue;
 
-            var other = new Rect(win.Left, win.Top, win.ActualWidth, win.ActualHeight);
+            // 盒子按可见卡片算：投影留白不算"压住"
+            var other = win is BoxWindow bw
+                ? BoxMetrics.CardRect(bw)
+                : new Rect(win.Left, win.Top, win.ActualWidth, win.ActualHeight);
             var hit = Rect.Intersect(self, other);
             if (hit.IsEmpty) continue;
             // 门槛按面积算而不是按边长：圆角、投影贴边只擦到几像素；
@@ -322,10 +334,15 @@ public partial class PanelWindow : Window
         double r = _box.Rounded ? Math.Clamp(_box.CornerSize + 2, 2, 18) : 2;
         Root.CornerRadius = new CornerRadius(r);
         ShadowCaster.CornerRadius = new CornerRadius(r);
+        CardTint.CornerRadius = new CornerRadius(r);
+        SurfaceSheen.CornerRadius = new CornerRadius(r);
+        UpdateShadowClip();
 
-        // 底色跟着重算：Root.Background 在 hover 时被赋过具体笔刷（那是本地值，
+        // 底色跟着重算：CardTint.Background 在 hover 时被赋过具体笔刷（那是本地值，
         // 会盖掉 XAML 里的 DynamicResource），换主题必须在这里补回来。
-        Root.Background = _theme.BrushOf(Root.IsMouseOver ? ThemeKeys.SurfaceHover : ThemeKeys.Surface);
+        bool hover = Root.IsMouseOver;
+        CardTint.Background = _theme.BrushOf(hover ? ThemeKeys.SurfaceHover : ThemeKeys.Surface);
+        SurfaceSheen.Background = _theme.BrushOf(hover ? ThemeKeys.SheenHover : ThemeKeys.Sheen);
 
         // 圆角变了，箭头能贴的范围也跟着变；构造期还没布局，跳过
         if (IsLoaded) UpdatePlacement();
@@ -334,11 +351,95 @@ public partial class PanelWindow : Window
     /// <summary>盒子设置改动后让已打开的面板跟随刷新（底色 / 圆角 / 前景对比色）。</summary>
     public void RefreshTheme() => ApplyTheme();
 
-    /// <summary>面板根 hover：只换底色，不动描边（描边归拖拽悬停与格子选中用）。</summary>
+    /// <summary>面板根 hover：只换底色与高光膜，不动描边（描边归拖拽悬停与格子选中用）。</summary>
     private void ApplyRootHover(bool hover)
     {
         if (!IsLoaded) return;
-        Root.Background = _theme.BrushOf(hover ? ThemeKeys.SurfaceHover : ThemeKeys.Surface);
+        CardTint.Background = _theme.BrushOf(hover ? ThemeKeys.SurfaceHover : ThemeKeys.Surface);
+        SurfaceSheen.Background = _theme.BrushOf(hover ? ThemeKeys.SheenHover : ThemeKeys.Sheen);
+    }
+
+    /// <summary>裁掉投影层的卡片矩形与箭头三角形：纯黑实心只留在卡外形成模糊阴影，
+    /// 卡片内部与箭头内部由底色层与高光膜绘制（与 BoxWindow.UpdateShadowClip 同一做法，
+    /// 额外把箭头挖进洞里，阴影才沿「卡片+箭头」的完整轮廓连续走）。
+    /// 顺带重算一笔画轮廓（卡片边线 + 箭头凸起共用同一条 Path 描边）。</summary>
+    private void UpdateShadowClip()
+    {
+        const double pad = 18; // OuterGrid.Margin，投影留白宽度
+        double w = ActualWidth - pad * 2, h = ActualHeight - pad * 2;
+        if (w <= 0 || h <= 0) return;
+        double r = Root.CornerRadius.TopLeft;
+        var outer = new RectangleGeometry(new Rect(-pad, -pad, w + pad * 2, h + pad * 2));
+        Geometry inner = new RectangleGeometry(new Rect(0, 0, w, h), r, r);
+        if (_arrowHole != null)
+            inner = new CombinedGeometry(GeometryCombineMode.Union, inner, _arrowHole);
+        ShadowHost.Clip = new CombinedGeometry(GeometryCombineMode.Exclude, outer, inner);
+        CardOutline.Data = BuildOutline(w, h, r);
+    }
+
+    /// <summary>卡片外轮廓一笔画：圆角矩形，箭头挂在的那条边向外凸出一个三角形。
+    /// 边线只有这一条 Path，卡片与箭头的接缝处天然连续——不再有横穿箭头根部的
+    /// 卡片边线，也不存在粗细/颜色对不上的「第二条边线」。</summary>
+    private Geometry BuildOutline(double w, double h, double r)
+    {
+        const double half = 11, len = 12;   // 与 UpdatePointer 的箭头常量一致
+        bool bump = _arrowVisible;
+        double ax = _arrowX, ay = _arrowY;
+        bool arcs = r >= 0.5;               // 圆角为 0 时用直线代替退化弧线
+        var g = new StreamGeometry { FillRule = FillRule.Nonzero };
+        using (var ctx = g.Open())
+        {
+            // 顺时针绕一圈：起点在左上角弧线的右端
+            ctx.BeginFigure(new Point(r, 0), false, true);
+            if (bump && _arrowSide == PointerSide.Up)
+            {
+                ctx.LineTo(new Point(ax - half, 0), true, true);
+                ctx.LineTo(new Point(ax, -len), true, true);
+                ctx.LineTo(new Point(ax + half, 0), true, true);
+            }
+            ctx.LineTo(new Point(w - r, 0), true, true);
+            if (arcs)
+                ctx.ArcTo(new Point(w, r), new Size(r, r), 0, false, SweepDirection.Clockwise, true, true);
+            else
+                ctx.LineTo(new Point(w, 0), true, true);
+
+            if (bump && _arrowSide == PointerSide.Right)
+            {
+                ctx.LineTo(new Point(w, ay - half), true, true);
+                ctx.LineTo(new Point(w + len, ay), true, true);
+                ctx.LineTo(new Point(w, ay + half), true, true);
+            }
+            ctx.LineTo(new Point(w, h - r), true, true);
+            if (arcs)
+                ctx.ArcTo(new Point(w - r, h), new Size(r, r), 0, false, SweepDirection.Clockwise, true, true);
+            else
+                ctx.LineTo(new Point(w, h), true, true);
+
+            if (bump && _arrowSide == PointerSide.Down)
+            {
+                ctx.LineTo(new Point(ax + half, h), true, true);
+                ctx.LineTo(new Point(ax, h + len), true, true);
+                ctx.LineTo(new Point(ax - half, h), true, true);
+            }
+            ctx.LineTo(new Point(r, h), true, true);
+            if (arcs)
+                ctx.ArcTo(new Point(0, h - r), new Size(r, r), 0, false, SweepDirection.Clockwise, true, true);
+            else
+                ctx.LineTo(new Point(0, h), true, true);
+
+            if (bump && _arrowSide == PointerSide.Left)
+            {
+                ctx.LineTo(new Point(0, ay + half), true, true);
+                ctx.LineTo(new Point(-len, ay), true, true);
+                ctx.LineTo(new Point(0, ay - half), true, true);
+            }
+            ctx.LineTo(new Point(0, r), true, true);
+            if (arcs)
+                ctx.ArcTo(new Point(r, 0), new Size(r, r), 0, false, SweepDirection.Clockwise, true, true);
+            else
+                ctx.LineTo(new Point(0, 0), true, true);
+        }
+        return g;
     }
 
     // 失焦 / Esc / × / 点盒子切换可能在关闭过程中再次触发关闭；
@@ -627,6 +728,14 @@ public partial class PanelWindow : Window
         catch (InvalidOperationException) { }
         ProfHideMs = sw.Elapsed.TotalMilliseconds;
 
+        // 面板即将销毁：趁已 Hide 先把位图缓存与列表引用卸掉，
+        // 否则缓存位图会一直挂到 GC 才释放（关闭几个面板后常驻内存明显偏高）
+        Root.CacheMode = null;
+        ShadowCaster.CacheMode = null;
+        Items.ItemsSource = null;
+        _allItems.Clear();
+        _items.Clear();
+
         Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
         {
             var closeSw = System.Diagnostics.Stopwatch.StartNew();
@@ -653,8 +762,10 @@ public partial class PanelWindow : Window
 
         // OuterGrid 外面还套了 18px 的投影留白，窗口坐标换成内容坐标要扣掉
         const double M = 18;
-        double cx = _owner.Left + _owner.ActualWidth / 2 - Left - M;
-        double cy = _owner.Top + _owner.ActualHeight / 2 - Top - M;
+        // 盒子的窗口矩形含投影留白，中心要按可见卡片算，缩放锚点才落在卡片上
+        var ownerCard = BoxMetrics.CardRect(_owner);
+        double cx = ownerCard.Left + ownerCard.Width / 2 - Left - M;
+        double cy = ownerCard.Top + ownerCard.Height / 2 - Top - M;
         double iw = Math.Max(1, w - M * 2);
         double ih = Math.Max(1, h - M * 2);
 
@@ -673,8 +784,9 @@ public partial class PanelWindow : Window
         const double M = 18;
         double w = ActualWidth > 0 ? ActualWidth : _designSize.Width;
         double h = ActualHeight > 0 ? ActualHeight : _designSize.Height;
-        double boxL = _owner.Left, boxT = _owner.Top;
-        double boxR = boxL + _owner.ActualWidth, boxB = boxT + _owner.ActualHeight;
+        var ownerCard = BoxMetrics.CardRect(_owner);
+        double boxL = ownerCard.Left, boxT = ownerCard.Top;
+        double boxR = ownerCard.Right, boxB = ownerCard.Bottom;
 
         // 用**可见边**判定，不能直接比 Left/Top：它俩含 18px 投影留白，
         // 而面板可见边到盒子只有 15px（ArrowLen + ArrowGap），差这 3px 会判反。
@@ -719,13 +831,17 @@ public partial class PanelWindow : Window
         _dropActive = active;
         if (active)
         {
-            Root.BorderBrush = _theme.BrushOf(ThemeKeys.BorderDrop);
+            CardOutline.Stroke = _theme.BrushOf(ThemeKeys.BorderDrop);
+            CardTint.Background = _theme.BrushOf(ThemeKeys.SurfaceDrop);
+            SurfaceSheen.Background = _theme.BrushOf(ThemeKeys.SheenDrop);
             FooterHint.Text = "松开鼠标即可收纳";
             FooterHint.Foreground = _theme.BrushOf(ThemeKeys.Accent);
         }
         else
         {
-            Root.BorderBrush = _theme.BrushOf(ThemeKeys.Border);
+            CardOutline.Stroke = _theme.BrushOf(ThemeKeys.Border);
+            CardTint.Background = _theme.BrushOf(Root.IsMouseOver ? ThemeKeys.SurfaceHover : ThemeKeys.Surface);
+            SurfaceSheen.Background = _theme.BrushOf(Root.IsMouseOver ? ThemeKeys.SheenHover : ThemeKeys.Sheen);
             FooterHint.Text = "拖入收纳 · 拖出放回桌面";
             FooterHint.Foreground = _theme.BrushOf(ThemeKeys.TextMuted);
         }
@@ -882,8 +998,9 @@ public partial class PanelWindow : Window
         const double ArrowGap = 3;  // 箭头尖到盒子的缝隙
         const double Seam = ArrowLen + ArrowGap;   // 可见边到盒子的距离
 
-        double boxL = _owner.Left, boxT = _owner.Top;
-        double boxR = boxL + _owner.ActualWidth, boxB = boxT + _owner.ActualHeight;
+        var ownerCard = BoxMetrics.CardRect(_owner);
+        double boxL = ownerCard.Left, boxT = ownerCard.Top;
+        double boxR = ownerCard.Right, boxB = ownerCard.Bottom;
         double boxCx = (boxL + boxR) / 2;
         double boxCy = (boxT + boxB) / 2;
 
@@ -1026,6 +1143,8 @@ public partial class PanelWindow : Window
     /// <summary>
     /// 把箭头摆到「盒子中心正对的那条边」上，并夹在圆角内侧 ——
     /// 盒子被拖到屏幕边缘、面板被迫横移时，箭头仍然指着盒子而不是面板正中。
+    /// 箭头只画填充与高光膜两层料；边线由 CardOutline 把「卡片+箭头」一笔画出，
+    /// 接缝处不再有独立的箭头描边，也不再有横穿箭头根部的卡片边线。
     /// </summary>
     private void UpdatePointer(PointerSide side, bool hidden,
         double contentLeft, double contentTop, double visW, double visH,
@@ -1034,7 +1153,13 @@ public partial class PanelWindow : Window
         if (hidden || visH < 60 || visW < 80)
         {
             PointerFill.Visibility = Visibility.Collapsed;
-            PointerEdge.Visibility = Visibility.Collapsed;
+            PointerSheen.Visibility = Visibility.Collapsed;
+            _arrowVisible = false;
+            if (_arrowHole != null)
+            {
+                _arrowHole = null;
+                UpdateShadowClip();
+            }
             return;
         }
 
@@ -1045,57 +1170,48 @@ public partial class PanelWindow : Window
         // 这个值和 UpdatePlacement 里的 pad 必须一致，否则"能对准"的判定会和实际画出来的位置对不上
         double pad = r + half + 4;
 
+        // 填充与高光膜共用同一个三角形和位置：高光膜只是叠在填充上的第二层料，
+        // 缺了它箭头就比卡片暗（卡片 = Surface + Sheen 两层）
+        void PlaceFill(string data, double left, double top)
+        {
+            PointerFill.Data = Geometry.Parse(data);
+            PointerSheen.Data = Geometry.Parse(data);
+            // Geometry.Parse 返回的是冻结（只读）的几何，挂平移前必须 Clone 出可变副本
+            _arrowHole = Geometry.Parse(data).Clone();
+            _arrowHole.Transform = new TranslateTransform(left, top);
+            Canvas.SetLeft(PointerFill, left);
+            Canvas.SetTop(PointerFill, top);
+            Canvas.SetLeft(PointerSheen, left);
+            Canvas.SetTop(PointerSheen, top);
+        }
+
+        _arrowSide = side;
+        _arrowVisible = true;
         if (side is PointerSide.Down or PointerSide.Up)
         {
             double ax = Math.Clamp(boxCx - contentLeft, pad, Math.Max(pad, visW - pad));
+            _arrowX = ax;
             if (side == PointerSide.Down)
-            {
-                PointerFill.Data = Geometry.Parse("M 0,0 L 22,0 L 11,12 Z");
-                PointerEdge.Data = Geometry.Parse("M 0,0 L 11,12 M 22,0 L 11,12");
-                // 抬高 1px 让填充盖住面板自己的 1px 描边，接缝处才不会出现一条横线
-                Canvas.SetLeft(PointerFill, ax - half);
-                Canvas.SetTop(PointerFill, visH - 1);
-                Canvas.SetLeft(PointerEdge, ax - half);
-                Canvas.SetTop(PointerEdge, visH - 1);
-            }
+                PlaceFill("M 0,0 L 22,0 L 11,12 Z", ax - half, visH);
             else
-            {
-                PointerFill.Data = Geometry.Parse("M 0,12 L 22,12 L 11,0 Z");
-                PointerEdge.Data = Geometry.Parse("M 0,12 L 11,0 M 22,12 L 11,0");
-                Canvas.SetLeft(PointerFill, ax - half);
-                Canvas.SetTop(PointerFill, -len + 1);
-                Canvas.SetLeft(PointerEdge, ax - half);
-                Canvas.SetTop(PointerEdge, -len + 1);
-            }
+                PlaceFill("M 0,12 L 22,12 L 11,0 Z", ax - half, -len);
         }
         else
         {
             // 侧放：箭头挂在左/右边，纵向对准盒子中心（盒子是横长条时也能指准）
             double ay = Math.Clamp(boxCy - contentTop, pad, Math.Max(pad, visH - pad));
+            _arrowY = ay;
             if (side == PointerSide.Right)
-            {
                 // 面板在盒子左侧，箭头从右边伸出去朝右
-                PointerFill.Data = Geometry.Parse("M 0,0 L 12,11 L 0,22 Z");
-                PointerEdge.Data = Geometry.Parse("M 0,0 L 12,11 M 0,22 L 12,11");
-                Canvas.SetLeft(PointerFill, visW - 1);
-                Canvas.SetTop(PointerFill, ay - half);
-                Canvas.SetLeft(PointerEdge, visW - 1);
-                Canvas.SetTop(PointerEdge, ay - half);
-            }
+                PlaceFill("M 0,0 L 12,11 L 0,22 Z", visW, ay - half);
             else
-            {
                 // 面板在盒子右侧，箭头从左边伸出去朝左
-                PointerFill.Data = Geometry.Parse("M 12,0 L 0,11 L 12,22 Z");
-                PointerEdge.Data = Geometry.Parse("M 12,0 L 0,11 M 12,22 L 0,11");
-                Canvas.SetLeft(PointerFill, -len + 1);
-                Canvas.SetTop(PointerFill, ay - half);
-                Canvas.SetLeft(PointerEdge, -len + 1);
-                Canvas.SetTop(PointerEdge, ay - half);
-            }
+                PlaceFill("M 12,0 L 0,11 L 12,22 Z", -len, ay - half);
         }
 
         PointerFill.Visibility = Visibility.Visible;
-        PointerEdge.Visibility = Visibility.Visible;
+        PointerSheen.Visibility = Visibility.Visible;
+        UpdateShadowClip();
     }
 
     // 面板比工作区还宽/高时 min>max 会让 Math.Clamp 抛异常，这里退化为贴左/贴上
@@ -1438,7 +1554,7 @@ public partial class PanelWindow : Window
         // 映射盒的"解散"语义不成立（文件不在本程序手里），干脆不提供这一项
         if (!ConfigStore.IsPortal(_box))
         {
-            var miDissolve = new MenuItem { Header = "解散收纳盒（文件放回桌面）" };
+            var miDissolve = new MenuItem { Header = "解散收纳盒（文件放回桌面）", Icon = MenuIcons.Create("unbox") };
             miDissolve.Click += (_, _) => DissolveBox();
             menu.Items.Add(miDissolve);
 
@@ -1450,6 +1566,7 @@ public partial class PanelWindow : Window
             Header = "按名称排序",
             IsCheckable = true,
             IsChecked = _sortMode == SortMode.Name,
+            Icon = MenuIcons.Create("sort-name"),
         };
         miSortName.Click += (_, _) => ApplySort(SortMode.Name);
         menu.Items.Add(miSortName);
@@ -1459,6 +1576,7 @@ public partial class PanelWindow : Window
             Header = "按放入时间排序",
             IsCheckable = true,
             IsChecked = _sortMode == SortMode.Added,
+            Icon = MenuIcons.Create("sort-time"),
         };
         miSortAdded.Click += (_, _) => ApplySort(SortMode.Added);
         menu.Items.Add(miSortAdded);
@@ -1893,7 +2011,7 @@ public partial class PanelWindow : Window
         var menu = new ContextMenu();
         AppearanceTheme.AttachMenu(menu, _box, _config.Settings.MenuOpacity, this);
 
-        var miOpen = new MenuItem { Header = multi ? $"打开（{sel.Count}）" : "打开" };
+        var miOpen = new MenuItem { Header = multi ? $"打开（{sel.Count}）" : "打开", Icon = MenuIcons.Create("open") };
         miOpen.Click += (_, _) =>
         {
             foreach (var i in sel) ShortcutService.Open(i.FilePath);
@@ -1902,21 +2020,21 @@ public partial class PanelWindow : Window
 
         if (!multi)
         {
-            var miLoc = new MenuItem { Header = "打开所在位置" };
+            var miLoc = new MenuItem { Header = "打开所在位置", Icon = MenuIcons.Create("folder") };
             miLoc.Click += (_, _) => ShortcutService.OpenContainingFolder(item.FilePath);
             menu.Items.Add(miLoc);
         }
 
         if (!multi)
         {
-            var miProp = new MenuItem { Header = "属性" };
+            var miProp = new MenuItem { Header = "属性", Icon = MenuIcons.Create("info") };
             miProp.Click += (_, _) => ShortcutService.ShowProperties(item.FilePath);
             menu.Items.Add(miProp);
         }
 
         menu.Items.Add(new Separator());
 
-        var miBack = new MenuItem { Header = multi ? $"放回桌面（{sel.Count}）" : "放回桌面" };
+        var miBack = new MenuItem { Header = multi ? $"放回桌面（{sel.Count}）" : "放回桌面", Icon = MenuIcons.Create("desktop") };
         miBack.Click += (_, _) => MoveBackToDesktop(sel);
         menu.Items.Add(miBack);
 

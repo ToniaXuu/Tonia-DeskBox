@@ -1,4 +1,5 @@
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows;
 using System.Windows.Media;
@@ -28,6 +29,8 @@ public partial class App : Application
     private readonly List<BoxWindow> _boxWindows = new();
     private DispatcherTimer? _healTimer;
     private DispatcherTimer? _layerTimer;
+    private DispatcherTimer? _trimTimer;
+    private long _lastTrimAt;
     private bool _startupCompleted;
 
     /// <summary>
@@ -41,6 +44,8 @@ public partial class App : Application
     private bool _tidyIconsAdded;
     /// <summary>导出/导入进行中：托盘菜单可以反复点，必须挡住重复任务（两者都会动数据目录）。</summary>
     private bool _transferBusy;
+    /// <summary>已排队一次行间距检查（同一帧里多个盒子改宽度时合并成一次）。</summary>
+    private bool _rowGapCheckQueued;
 
     public ConfigStore Store { get; private set; } = null!;
     public AppConfig Config { get; private set; } = null!;
@@ -78,6 +83,8 @@ public partial class App : Application
         StartQuitListener();
 
         Store = new ConfigStore();        Config = Store.Load();
+        // 盒子间距来自全局设置；旧配置没有这个字段时反序列化为默认 12
+        BoxPlacementService.Gap = BoxPlacementService.NormalizeGap(Config.Settings.BoxGap);
 
         // 主题服务必须早于托盘和任何盒子窗口：图标版本、应用级默认笔刷都依赖它
         ThemeService.Initialize(Config.Settings.ThemeMode);
@@ -85,7 +92,7 @@ public partial class App : Application
         AppIconService.Initialize(ThemeService.LightForIcons);
         _appTheme.Update(ThemeService.ResolveColor(null), AppearanceTheme.DefaultOpacity, "新建盒子");
 
-        _tray = new TrayService(Config, () => Store.DataRoot, Store.Log);
+        _tray = new TrayService(Store.Log);
         WireTray();
         SetupHotkeys();
 
@@ -94,6 +101,10 @@ public partial class App : Application
         // 该分支永远为 false；且它与"首启一个空盒"的产品口径冲突，故整段移除。
         foreach (var box in Config.Boxes)
             ShowBox(box);
+
+        // 启动后首帧量完真实尺寸再检查紧贴的盒子：老版本吸附是零间距，已有排版不会自动变松，
+        // 这里只做一次「把贴在一起的横排练出呼吸缝」的保守修正（不动本来就有缝的盒子）。
+        Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(RespaceFlushBoxes));
 
         // 自愈节拍：一个定时器同时照看盒子和托盘。
         // 盒子每拍检查存活与落位；托盘只在「没挂上」时每拍重试，挂上了就每 10 拍做一次
@@ -107,6 +118,7 @@ public partial class App : Application
         _healTimer.Start();
 
         StartLayerGuard();
+        StartMemoryTrim();
 
         _ = PrefetchIconsAsync();
         _startupCompleted = true;
@@ -150,7 +162,7 @@ public partial class App : Application
                         Shutdown();
                         return;
                     }
-                    ExitApp();
+                    ExitApp("收到 --quit 退出信号");
                 }));
             }
         })
@@ -188,13 +200,8 @@ public partial class App : Application
         _tray.HideAllRequested += HideAll;
         _tray.TidyRequested += TidyDesktop;
         _tray.RestoreRequested += RestoreDesktop;
-        _tray.AutoSortRequested += AutoSortBoxes;
-        _tray.AutoStartToggled += OnAutoStartToggled;
         _tray.GlobalSettingsRequested += OpenGlobalSettings;
-        _tray.ExportRequested += ExportBackup;
-        _tray.ImportRequested += ImportBackup;
-        _tray.UpdateRequested += OpenUpdate;
-        _tray.ExitRequested += ExitApp;
+        _tray.ExitRequested += () => ExitApp("托盘菜单退出");
     }
 
     // ---------- 全局热键 ----------
@@ -245,6 +252,73 @@ public partial class App : Application
             w.BringToFront();
     }
 
+    // ---------- 空闲工作集回收 ----------
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LastInputInfo
+    {
+        public uint cbSize;
+        public uint dwTime;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetLastInputInfo(ref LastInputInfo info);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("psapi.dll")]
+    private static extern bool EmptyWorkingSet(IntPtr hProcess);
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int vKey);
+
+    /// <summary>
+    /// 交互停下来就把已经用不到的常驻页交还给系统（EmptyWorkingSet）。
+    /// 阈值定在「键鼠 1.2 秒没新输入」而不是原来的 3 秒：任务管理器一停手就能看到数字回落；
+    /// 按住鼠标（拖盒子/拖文件）期间绝不回收，避免拖到一半集中换页；
+    /// 只换出闲置页，下次点开盒子/面板按需换回，功能与数据不受影响。
+    /// </summary>
+    private void StartMemoryTrim()
+    {
+        if (_trimTimer != null) return;
+        _trimTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromSeconds(1),
+        };
+        _trimTimer.Tick += (_, _) => TrimWorkingSetWhenIdle();
+        _trimTimer.Start();
+    }
+
+    private void TrimWorkingSetWhenIdle()
+    {
+        if (StorageBusy) return;
+        // 左/右/中键按下时（拖动盒子、拖入文件、框选）不回收
+        if ((GetAsyncKeyState(0x01) & 0x8000) != 0 ||
+            (GetAsyncKeyState(0x02) & 0x8000) != 0 ||
+            (GetAsyncKeyState(0x04) & 0x8000) != 0) return;
+
+        var info = new LastInputInfo { cbSize = (uint)Marshal.SizeOf<LastInputInfo>() };
+        if (!GetLastInputInfo(ref info)) return;
+        uint idleMs = unchecked((uint)Environment.TickCount - info.dwTime);
+        if (idleMs < 1200) return;
+
+        long now = Environment.TickCount64;
+        if (now - _lastTrimAt < 3000) return;
+
+        try
+        {
+            using var proc = System.Diagnostics.Process.GetCurrentProcess();
+            if (proc.WorkingSet64 < 70L * 1024 * 1024) return;
+            if (EmptyWorkingSet(GetCurrentProcess()))
+                _lastTrimAt = now;
+        }
+        catch
+        {
+            // 内存回收失败不该影响正常使用
+        }
+    }
+
     // 后台预热图标缓存：启动后先把各盒子的图标提取好，用户点盒子时面板能秒开
     private async Task PrefetchIconsAsync()
     {
@@ -261,7 +335,7 @@ public partial class App : Application
             List<string> entries;
             try
             {
-                var limit = box.Kind == BoxKind.Portal ? 60 : 400;
+                var limit = box.Kind == BoxKind.Portal ? 60 : 160;
                 entries = Directory.EnumerateFileSystemEntries(dir).Take(limit).ToList();
             }
             catch
@@ -305,8 +379,9 @@ public partial class App : Application
 
     private void GuardDesktopLayer()
     {
-        // 迁移期间盒子在重建，别在这里插一脚
-        if (StorageBusy) return;
+        // 迁移期间盒子在重建，别在这里插一脚；拖动期间跳过 300ms 的 Z 序巡检，
+        // 避免中途遍历窗口链/发 SetWindowPos 打断拖动帧节奏
+        if (StorageBusy || AnyBoxDragging()) return;
 
         // 顺手记一下「上一次前台是哪个应用」：点盒子的那一刻前台已经变成盒子自己了，
         // 等到要判断「应用是否最大化」时再问就晚了（见 DesktopLayer.RememberForeground）。
@@ -319,10 +394,302 @@ public partial class App : Application
         }
     }
 
+    /// <summary>
+    /// 启动后补一次间距检查：老版本的吸附是零间距，已有排版不会自动变松；
+    /// 这里把同排里仍小于当前间距的相邻盒子推开（见 <see cref="EnsureRowGaps"/>）。
+    /// </summary>
+    private void RespaceFlushBoxes()
+    {
+        EnsureRowGaps();
+        EnsureNoOverlaps();
+    }
+
+    /// <summary>是否有任意盒子正在被拖动（守护/自愈/间距检查都要在这期间让路）。</summary>
+    private bool AnyBoxDragging()
+    {
+        foreach (var w in _boxWindows)
+            if (w.IsDragging) return true;
+        return false;
+    }
+
+    /// <summary>
+    /// 盒子宽度可能变了（预览态宽度随内容增减、切换展示方式、手柄调整结束）：
+    /// 排一次空闲检查，把同排里被压到小于间距的相邻盒子推开。多个 SizeChanged 合并成一次。
+    /// </summary>
+    public void QueueRowGapCheck()
+    {
+        if (_rowGapCheckQueued || StorageBusy) return;
+        _rowGapCheckQueued = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, new Action(() =>
+        {
+            _rowGapCheckQueued = false;
+            if (StorageBusy || AnyBoxDragging()) return;
+            EnsureRowGaps();
+            EnsureNoOverlaps();
+        }));
+    }
+
+    /// <summary>
+    /// 把同一横排里「相邻缝隙小于当前 Gap」的盒子从左到右推开到至少 Gap：
+    /// 保留每组最左盒子的位置，右侧空间不够时整排左移，仍放不下则跳过该排。
+    /// 先对每个窗口 UpdateLayout 再取 ActualWidth —— 预览盒的宽度由内容决定，
+    /// 刚改过内容/设置时 ActualWidth 还是旧值，拿旧宽度排间距会让后面那一对重新贴上。
+    /// </summary>
+    private void EnsureRowGaps()
+    {
+        if (StorageBusy || AnyBoxDragging()) return;
+
+        double pad = BoxMetrics.ShadowPad;
+        double gap = BoxPlacementService.Gap;
+        var wins = _boxWindows.Where(w => w.IsLoaded && w.Visibility == Visibility.Visible).ToList();
+        foreach (var w in wins) w.UpdateLayout();
+
+        var items = wins
+            .Where(w => w.ActualWidth > pad * 2 && w.ActualHeight > pad * 2)
+            .Select(w => (Win: w, Card: BoxMetrics.CardRect(w)))
+            .OrderBy(x => Math.Round(x.Card.Top))
+            .ThenBy(x => x.Card.Left)
+            .ToList();
+        if (items.Count < 2) return;
+
+        bool changed = false;
+        int i = 0;
+        while (i < items.Count)
+        {
+            // 收集同一横排的连续盒子：两两垂直方向大部分重叠即视为一排行
+            int j = i + 1;
+            double rowTop = items[i].Card.Top;
+            while (j < items.Count)
+            {
+                var c = items[j].Card;
+                double overlapV = Math.Min(items[i].Card.Bottom, c.Bottom) - Math.Max(items[i].Card.Top, c.Top);
+                if (Math.Abs(c.Top - rowTop) > 4 || overlapV <= 0) break;
+                j++;
+            }
+
+            if (j - i >= 2)
+            {
+                var row = items.GetRange(i, j - i).OrderBy(x => x.Card.Left).ToList();
+                bool tight = false;
+                for (int k = 1; k < row.Count; k++)
+                    if (row[k].Card.Left - row[k - 1].Card.Right < gap - 0.5) { tight = true; break; }
+
+                if (tight)
+                {
+                    var newX = new double[row.Count];
+                    newX[0] = row[0].Card.Left;
+                    for (int k = 1; k < row.Count; k++)
+                        newX[k] = Math.Max(row[k].Card.Left, newX[k - 1] + row[k - 1].Card.Width + gap);
+
+                    double newRight = newX[^1] + row[^1].Card.Width;
+                    var first = row[0].Win;
+                    var wa = ScreenUtil.WorkAreaPx(new System.Windows.Interop.WindowInteropHelper(first).Handle);
+                    double dpi = VisualTreeHelper.GetDpi(first).PixelsPerDip;
+                    double waLeft = wa.X / dpi, waRight = wa.Right / dpi;
+                    if (newRight > waRight)
+                    {
+                        double back = newRight - waRight;
+                        if (newX[0] - back >= waLeft)
+                            for (int k = 0; k < row.Count; k++) newX[k] -= back;
+                        else
+                            goto NextRow;
+                    }
+
+                    for (int k = 0; k < row.Count; k++)
+                    {
+                        var (win, card) = row[k];
+                        if (Math.Abs(newX[k] - card.Left) < 0.5) continue;
+                        win.Left = newX[k] - pad;
+                        win.Box.X = newX[k];
+                        changed = true;
+                    }
+                }
+            }
+            NextRow:
+            i = j;
+        }
+
+        if (changed)
+        {
+            foreach (var it in items) it.Win.SnapPanel();
+            Store.Save(Config);
+        }
+    }
+
+    /// <summary>
+    /// 兜底消除任意两块盒子的重叠（启动恢复旧配置、预览宽度/高度变化、导入合并等路径都可能产生）。
+    /// 只移动"后来者"（按配置/层级顺序），已有盒子坐标不动；优先就近推开，
+    /// 找不到不重叠的位置就保持原样，不会为了一个找不到的空位反复挪动。
+    /// </summary>
+    private void EnsureNoOverlaps()
+    {
+        if (StorageBusy || AnyBoxDragging()) return;
+
+        double pad = BoxMetrics.ShadowPad;
+        var wins = _boxWindows.Where(w => w.IsLoaded && w.Visibility == Visibility.Visible).ToList();
+        if (wins.Count < 2) return;
+        foreach (var w in wins) w.UpdateLayout();
+
+        var placed = new List<BoxArea>(wins.Count);
+        bool changed = false;
+
+        foreach (var w in wins)
+        {
+            var card = BoxMetrics.CardRect(w);
+            if (card.Width <= 0.5 || card.Height <= 0.5) continue;
+            var area = new BoxArea(card.Left, card.Top, card.Width, card.Height);
+
+            if (placed.Any(p => p.Overlaps(area)))
+            {
+                // 工作区按这个盒子所在的显示器取，多屏（含负坐标副屏）下不能把它拉回主屏
+                var hwnd = new System.Windows.Interop.WindowInteropHelper(w).Handle;
+                var waPx = ScreenUtil.WorkAreaPx(hwnd);
+                double dpi = VisualTreeHelper.GetDpi(w).PixelsPerDip;
+                if (dpi <= 0) dpi = 1;
+                var work = new BoxArea(waPx.X / dpi, waPx.Y / dpi, waPx.Width / dpi, waPx.Height / dpi);
+
+                bool fixedPos = DragConstraintService.TrySeparate(
+                    area.X, area.Y, area.W, area.H, work, placed, BoxPlacementService.Gap,
+                    out double nx, out double ny);
+                if (!fixedPos)
+                {
+                    var (fx, fy) = BoxPlacementService.FindFreeSpot(work, area.W, area.H, placed, (area.X, area.Y));
+                    var candidate = new BoxArea(fx, fy, area.W, area.H);
+                    if (!placed.Any(p => candidate.Overlaps(p, BoxPlacementService.Gap)))
+                    {
+                        nx = fx;
+                        ny = fy;
+                        fixedPos = true;
+                    }
+                }
+
+                if (fixedPos)
+                {
+                    w.Left = nx - pad;
+                    w.Top = ny - pad;
+                    w.Box.X = nx;
+                    w.Box.Y = ny;
+                    area = new BoxArea(nx, ny, area.W, area.H);
+                    changed = true;
+                }
+            }
+            placed.Add(area);
+        }
+
+        if (changed)
+        {
+            foreach (var w in wins) w.SnapPanel();
+            Store.Save(Config);
+        }
+    }
+
+    /// <summary>
+    /// 全局设置里改了「间距」后立即生效：更新吸附/落位使用的 Gap，并把当前已经按旧间距
+    /// 吸附成排的横排盒子按新间距重新排一遍（保留每组最左盒子的位置，整排超屏时整体回移）。
+    /// 挨得不够"标准间距"的（用户自己随手留的空隙）不动；最后再兜底一次最小间距。
+    /// </summary>
+    public void ApplyBoxGap(double oldGap, double newGap)
+    {
+        oldGap = BoxPlacementService.NormalizeGap(oldGap);
+        newGap = BoxPlacementService.NormalizeGap(newGap);
+        BoxPlacementService.Gap = newGap;
+        if (StorageBusy) return;
+
+        if (Math.Abs(newGap - oldGap) >= 0.01)
+        {
+            double pad = BoxMetrics.ShadowPad;
+            var wins = _boxWindows.Where(w => w.IsLoaded && w.Visibility == Visibility.Visible).ToList();
+            // 刚走完 ApplyGlobalToAllBoxes（会重建预览），此刻 ActualWidth 可能还是旧值：
+            // 先把布局量完再排间距，否则会按旧宽度算位置，后面那一对反而贴得更紧
+            foreach (var w in wins) w.UpdateLayout();
+            var items = wins
+                .Where(w => w.ActualWidth > pad * 2 && w.ActualHeight > pad * 2)
+                .Select(w => (Win: w, Card: BoxMetrics.CardRect(w)))
+                .OrderBy(x => Math.Round(x.Card.Top))
+                .ThenBy(x => x.Card.Left)
+                .ToList();
+
+            if (items.Count >= 2)
+            {
+                double tol = oldGap <= 0.01 ? 2.5 : 4;
+                bool changed = false;
+                int i = 0;
+                while (i < items.Count)
+                {
+                    int j = i + 1;
+                    double rowTop = items[i].Card.Top;
+                    while (j < items.Count)
+                    {
+                        var c = items[j].Card;
+                        double overlapV = Math.Min(items[i].Card.Bottom, c.Bottom) - Math.Max(items[i].Card.Top, c.Top);
+                        if (Math.Abs(c.Top - rowTop) > 4 || overlapV <= 0) break;
+                        j++;
+                    }
+
+                    if (j - i >= 2)
+                    {
+                        var row = items.GetRange(i, j - i).OrderBy(x => x.Card.Left).ToList();
+                        bool linked = true;
+                        for (int k = 1; k < row.Count; k++)
+                        {
+                            double g = row[k].Card.Left - row[k - 1].Card.Right;
+                            if (Math.Abs(g - oldGap) > tol) { linked = false; break; }
+                        }
+
+                        if (linked)
+                        {
+                            var newX = new double[row.Count];
+                            newX[0] = row[0].Card.Left;
+                            for (int k = 1; k < row.Count; k++)
+                                newX[k] = newX[k - 1] + row[k - 1].Card.Width + newGap;
+
+                            double newRight = newX[^1] + row[^1].Card.Width;
+                            var first = row[0].Win;
+                            var wa = ScreenUtil.WorkAreaPx(new System.Windows.Interop.WindowInteropHelper(first).Handle);
+                            double dpi = VisualTreeHelper.GetDpi(first).PixelsPerDip;
+                            double waLeft = wa.X / dpi, waRight = wa.Right / dpi;
+                            if (newRight > waRight)
+                            {
+                                double back = newRight - waRight;
+                                if (newX[0] - back >= waLeft)
+                                    for (int k = 0; k < row.Count; k++) newX[k] -= back;
+                                else
+                                    goto NextGroup;
+                            }
+
+                            for (int k = 0; k < row.Count; k++)
+                            {
+                                var (win, card) = row[k];
+                                if (Math.Abs(newX[k] - card.Left) < 0.5) continue;
+                                win.Left = newX[k] - pad;
+                                win.Box.X = newX[k];
+                                changed = true;
+                            }
+                        }
+                    }
+                    NextGroup:
+                    i = j;
+                }
+
+                if (changed)
+                {
+                    foreach (var it in items) it.Win.SnapPanel();
+                    Store.Save(Config);
+                }
+            }
+        }
+
+        // 间距值没变也要补一次：预览盒宽度随内容变化后可能已经压到邻盒，
+        // 之前被压紧的那一对不能因为「oldGap == newGap」就被跳过
+        EnsureRowGaps();
+        EnsureNoOverlaps();
+    }
+
     private void HealBoxes()
     {
-        // 迁移期间目录正在被搬走，盒子不可见是正常的，不要在这里抢着重建
-        if (StorageBusy) return;
+        // 迁移期间目录正在被搬走，盒子不可见是正常的，不要在这里抢着重建；
+        // 拖动期间不要插手位置校正，避免把正在拖的盒子拉回去
+        if (StorageBusy || AnyBoxDragging()) return;
 
         bool positionChanged = false;
         foreach (var box in Config.Boxes)
@@ -340,33 +707,39 @@ public partial class App : Application
             // 同时把修正后的坐标写回配置，避免重启又弹回旧位置
             if (SnapService.ClampIntoScreen(w))
             {
-                box.X = w.Left;
-                box.Y = w.Top;
+                // 配置里存的是可见卡片坐标，窗口矩形含两侧投影留白
+                box.X = w.Left + BoxMetrics.ShadowPad;
+                box.Y = w.Top + BoxMetrics.ShadowPad;
                 positionChanged = true;
             }
         }
         if (positionChanged) Store.Save(Config);
     }
 
-    private void AutoSortBoxes()
+    public void AutoSortBoxes()
     {
-        var wins = _boxWindows.Where(w => w.IsLoaded && w.ActualWidth > 0).ToList();
+        double pad = BoxMetrics.ShadowPad;
+        double gap = BoxPlacementService.Gap;
+        var wins = _boxWindows.Where(w => w.IsLoaded && w.ActualWidth > pad * 2).ToList();
         if (wins.Count == 0) return;
 
         var wa = ScreenUtil.PrimaryWorkAreaPx();
         double dpi = VisualTreeHelper.GetDpi(wins[0]).PixelsPerDip;
-        double totalW = wins.Sum(w => w.ActualWidth);
+        // 排成一排按可见卡片宽度算，窗口的投影留白不参与排版；每两个盒子之间留 Gap
+        double totalW = wins.Sum(w => BoxMetrics.CardRect(w).Width) + gap * Math.Max(0, wins.Count - 1);
         double x = wa.X / dpi + (wa.Width / dpi - totalW) / 2;
         double bottom = wa.Bottom / dpi;
 
         foreach (var w in wins)
         {
-            w.Left = x;
-            w.Top = bottom - w.ActualHeight;
+            double cardW = BoxMetrics.CardRect(w).Width;
+            double cardH = BoxMetrics.CardRect(w).Height;
+            w.Left = x - pad;
+            w.Top = bottom - cardH - pad;
             w.Box.X = x;
-            w.Box.Y = w.Top;
+            w.Box.Y = bottom - cardH;
             w.SnapPanel();
-            x += w.ActualWidth;
+            x += cardW + gap;
         }
         Store.Save(Config);
     }
@@ -459,9 +832,11 @@ public partial class App : Application
         foreach (var b in boxes) ShowBox(b);
         _healTimer?.Start();
         _ = PrefetchIconsAsync();
+        // 导入 / 迁移重建后的盒子可能来自另一台机器的排版：空闲时补一次间距与重叠修复
+        Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(RespaceFlushBoxes));
     }
 
-    private void CreateBox()
+    public void CreateBox()
     {
         var existing = Config.Boxes.Select(b => b.Name).ToHashSet(StringComparer.Ordinal);
         var name = "新建盒子";
@@ -494,6 +869,19 @@ public partial class App : Application
         box.X = 120 + n * 26;
         box.Y = 120 + n * 20;
         ClampIntoWorkArea(box);
+
+        // 级联位置若压住已有盒子（或打开的盒子面板），改用「找空地」落位，
+        // 保证新盒子同样不会覆盖到别的盒子上
+        double w = box.W > 0 ? box.W : BoxPlacementService.DefaultWidth;
+        double h = box.H > 0 ? box.H : BoxPlacementService.DefaultHeight;
+        var area = new BoxArea(box.X, box.Y, w, h);
+        var obstacles = CollectOccupiedAreas();
+        if (obstacles.Any(o => area.Overlaps(o)))
+        {
+            var (x, y) = BoxPlacementService.FindFreeSpot(WorkAreaArea(), w, h, obstacles, (box.X, box.Y));
+            box.X = x;
+            box.Y = y;
+        }
     }
 
     // ---------- 整理时的新盒子落位 ----------
@@ -552,9 +940,10 @@ public partial class App : Application
             if (box.Hidden) continue;
 
             var win = _boxWindows.FirstOrDefault(x => ReferenceEquals(x.Box, box));
-            if (win is { IsVisible: true } && win.ActualWidth > 0 && win.ActualHeight > 0)
+            if (win is { IsVisible: true } && win.ActualWidth > BoxMetrics.ShadowPad * 2 && win.ActualHeight > BoxMetrics.ShadowPad * 2)
             {
-                areas.Add(new BoxArea(win.Left, win.Top, win.ActualWidth, win.ActualHeight));
+                var card = BoxMetrics.CardRect(win);
+                areas.Add(new BoxArea(card.Left, card.Top, card.Width, card.Height));
                 continue;
             }
 
@@ -601,14 +990,15 @@ public partial class App : Application
         var obstacles = _tidyObstacles;
         if (obstacles == null || window == null) return;
 
-        double w = window.ActualWidth > 0 ? window.ActualWidth : box.W;
-        double h = window.ActualHeight > 0 ? window.ActualHeight : box.H;
+        var card = BoxMetrics.CardRect(window);
+        double w = card.Width > 0 ? card.Width : box.W;
+        double h = card.Height > 0 ? card.Height : box.H;
         if (w <= 0 || h <= 0) return;
 
         // 先把自己先前占的估算矩形摘掉（按引用值精确匹配），否则会和自己相撞
         obstacles.RemoveAll(a => a == estimate);
 
-        var actual = new BoxArea(window.Left, window.Top, w, h);
+        var actual = new BoxArea(card.Left, card.Top, w, h);
         bool clash = obstacles.Any(o => actual.Overlaps(o, BoxPlacementService.Gap));
 
         if (clash)
@@ -616,13 +1006,13 @@ public partial class App : Application
             // 就近重排：实测比估算大是常事，此时只该在原地附近挪一点，
             // 而不是跳回屏幕另一头的空位
             var (x, y) = BoxPlacementService.FindFreeSpot(
-                WorkAreaArea(), w, h, obstacles, (window.Left, window.Top));
+                WorkAreaArea(), w, h, obstacles, (card.Left, card.Top));
             box.X = x;
             box.Y = y;
             try
             {
-                window.Left = x;
-                window.Top = y;
+                window.Left = x - BoxMetrics.ShadowPad;
+                window.Top = y - BoxMetrics.ShadowPad;
             }
             catch (InvalidOperationException)
             {
@@ -635,8 +1025,8 @@ public partial class App : Application
         else
         {
             // Loaded 里的 ClampIntoScreen 可能微调过窗口，以实际位置为准
-            box.X = window.Left;
-            box.Y = window.Top;
+            box.X = card.Left;
+            box.Y = card.Top;
         }
 
         obstacles.Add(actual);
@@ -649,7 +1039,7 @@ public partial class App : Application
     /// 这是本项目从「只能搬」到「也能镜像」的关键一步 —— 以前把 D:\项目\xxx 拖进来
     /// 等于真搬家，IDE 里的路径全失效，所以用户只敢收纳快捷方式。
     /// </summary>
-    private void MapFolder()
+    public void MapFolder()
     {
         var dlg = new OpenFolderDialog
         {
@@ -721,7 +1111,7 @@ public partial class App : Application
     /// 托盘「一键整理桌面…」：扫桌面 → 预览勾选 → 批量搬进按分类命名的盒子。
     /// 预览这一步就是试运行，点确认之前不动任何文件。
     /// </summary>
-    private void TidyDesktop()
+    public void TidyDesktop()
     {
         // 数据根 / 配置目录可能就在桌面上（绿色版），不能把自己搬进自己
         var groups = DesktopTidyService.Scan(
@@ -764,7 +1154,7 @@ public partial class App : Application
     /// 只认**最近一次**整理的快照（<c>tidy-state.json</c>）。做多层历史栈意味着
     /// "恢复"要选恢复到哪一次，而每次整理后桌面上又会有新东西 —— 那个心智模型比"撤回上一步"难懂得多。
     /// </summary>
-    private void RestoreDesktop()
+    public void RestoreDesktop()
     {
         var state = TidyStateStore.TryLoad(Store.ConfigDir, out string loadError);
         if (state == null)
@@ -988,11 +1378,13 @@ public partial class App : Application
 
     private void OpenGlobalSettings()
     {
+        // 与「盒子设置」一致：独立非模态窗口，改动可以边看桌面边调
         var dlg = new GlobalSettingsWindow(Config, Store)
         {
             Owner = _boxWindows.FirstOrDefault(w => w.IsLoaded),
         };
-        dlg.ShowDialog();
+        dlg.Show();
+        dlg.Activate();
     }
 
     /// <summary>
@@ -1015,7 +1407,7 @@ public partial class App : Application
             w.ApplySettings();
     }
 
-    public void ApplyGlobalToAllBoxes(GlobalBoxSettings g)
+    public void ApplyGlobalToAllBoxes(GlobalBoxSettings g, bool save = true)
     {
         foreach (var box in Config.Boxes)
         {
@@ -1025,7 +1417,7 @@ public partial class App : Application
             box.CornerSize = g.CornerSize;
             box.Topmost = g.Topmost;
         }
-        Store.Save(Config);
+        if (save) Store.Save(Config);
 
         // 底色 / 圆角 / 分类色都是可变笔刷，原地刷新即可，无需重建窗口
         foreach (var w in _boxWindows.ToList())
@@ -1045,19 +1437,19 @@ public partial class App : Application
         Store.Save(Config);
     }
 
-    private void ShowAll()
+    public void ShowAll()
     {
         foreach (var w in _boxWindows.ToList())
             w.SetVisible(true);
     }
 
-    private void HideAll()
+    public void HideAll()
     {
         foreach (var w in _boxWindows.ToList())
             w.SetVisible(false);
     }
 
-    private void OnAutoStartToggled(bool enabled)
+    public void OnAutoStartToggled(bool enabled)
     {
         try
         {
@@ -1085,7 +1477,7 @@ public partial class App : Application
     /// 2) 压缩丢到后台线程，进度窗负责显示进度 + 取消；
     /// 3) 同一时刻只允许一个导出任务。
     /// </summary>
-    private void ExportBackup()
+    public void ExportBackup()
     {
         if (_transferBusy) return;
         _transferBusy = true;
@@ -1183,7 +1575,7 @@ public partial class App : Application
     /// 2) 先解压到数据根旁边的临时目录，解压失败时现有数据毫发无伤；
     /// 3) 替换只做整目录改名，旧数据留在 *.before-import-时间戳，不删除。
     /// </summary>
-    private void ImportBackup()
+    public void ImportBackup()
     {
         if (_transferBusy) return;
         _transferBusy = true;
@@ -1398,7 +1790,7 @@ public partial class App : Application
         // 托盘持有的是旧配置对象，必须重建，否则菜单里的外观与自启勾选还是旧的
         _tray?.Dispose();
         _tray = null;
-        _tray = new TrayService(Config, () => Store.DataRoot, Store.Log);
+        _tray = new TrayService(Store.Log);
         WireTray();
 
         // 备份里可能带一套不同的热键配置，重新注册一次
@@ -1427,7 +1819,7 @@ public partial class App : Application
     /// 只有安装包真的起来了才退出本进程——因为安装包要替换的正是正在运行的 exe。
     /// 盒子的数据目录与 config.json 都在安装包的覆盖范围之外，不受影响。
     /// </summary>
-    private void OpenUpdate()
+    public void OpenUpdate()
     {
         var dlg = new UpdateWindow(Config, Store);
         dlg.ShowDialog();
@@ -1436,11 +1828,13 @@ public partial class App : Application
 
         // 退出前再落一次盘，避免安装包立刻结束进程时丢掉最后一次改动
         Store.Save(Config);
-        ExitApp();
+        ExitApp("拉起更新安装包");
     }
 
-    private void ExitApp()
+    private void ExitApp(string reason)
     {
+        // 记下是谁让程序退出的：之前出现过无故退出（退出码 0）却查不到触发源的情况
+        Store?.Log($"[退出] {reason}");
         foreach (var w in _boxWindows.ToList())
             w.Close();
         Shutdown();
@@ -1449,6 +1843,7 @@ public partial class App : Application
     protected override void OnExit(ExitEventArgs e)
     {
         _layerTimer?.Stop();
+        _trimTimer?.Stop();
         ThemeService.Changed -= OnThemeChanged;
         ThemeService.Shutdown();
         _hotkeys?.Dispose();

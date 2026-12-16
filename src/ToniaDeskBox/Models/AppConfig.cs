@@ -38,6 +38,12 @@ public class AppSettings
     /// </summary>
     public double MenuOpacity { get; set; } = 0.96;
 
+    /// <summary>
+    /// 相邻盒子之间的呼吸缝（DIP/px，0–32）。0 = 允许贴边，默认 12。
+    /// 影响：拖拽吸附 / 防重叠推出、自动排列、新盒子落位、以及全局设置里调整后的即时重排。
+    /// </summary>
+    public double BoxGap { get; set; } = 12;
+
     // 盒子文件（含被拖入的真实文件）的根目录。null / 空 = 用默认位置。
     // 盒子可能收纳几百 MB 甚至几 GB 的文件，所以允许挪到数据盘，避免撑爆系统盘。
     public string? DataRoot { get; set; }

@@ -85,6 +85,12 @@ internal static class Program
         if (args.Length > 0 && args[0] == "--iconplace")
             return IconPlaceProbe();
 
+        if (args.Length > 0 && args[0] == "--dragtest")
+            return DragTest();
+
+        if (args.Length > 0 && args[0] == "--menuprobe")
+            return MenuProbe();
+
         if (args.Length > 0) _outDir = args[0];
         Directory.CreateDirectory(_outDir);
         AppearanceTheme.AttachApplication();
@@ -251,16 +257,16 @@ internal static class Program
         var menu = new ContextMenu();
         AppearanceTheme.AttachMenu(menu, config.Boxes[0], 0.96);
 
-        var mode = new MenuItem { Header = "展示方式" };
+        var mode = new MenuItem { Header = "展示方式", Icon = MenuIcons.Create("layers") };
         mode.Items.Add(new MenuItem { Header = "缩略图 + 标题", IsCheckable = true, IsChecked = true });
         mode.Items.Add(new MenuItem { Header = "仅标题", IsCheckable = true });
         mode.Items.Add(new MenuItem { Header = "显示内容", IsCheckable = true });
+        menu.Items.Add(new MenuItem { Header = "盒子设置…", Icon = MenuIcons.Create("settings") });
         menu.Items.Add(mode);
         menu.Items.Add(new Separator());
-        menu.Items.Add(new MenuItem { Header = "盒子设置…" });
-        menu.Items.Add(new MenuItem { Header = "打开数据目录" });
+        menu.Items.Add(new MenuItem { Header = "打开数据目录", Icon = MenuIcons.Create("folder") });
         menu.Items.Add(new Separator());
-        menu.Items.Add(new MenuItem { Header = "删除盒子（内有 8 个文件）", IsEnabled = false });
+        menu.Items.Add(new MenuItem { Header = "删除盒子（内有 8 个文件）", IsEnabled = false, Icon = MenuIcons.Create("trash") });
 
         // 位置随便给一个值即可：Popup 会被系统夹回可用区域内，这里只看渲染结果
         menu.Placement = PlacementMode.Absolute;
@@ -269,7 +275,7 @@ internal static class Program
         menu.IsOpen = true;
         Pump(400);
 
-        var menuShot = new Shot(Capture(menu, 208, 146), 0, 0);
+        var menuShot = new Shot(Capture(menu, 232, 188), 0, 0);
 
         mode.IsSubmenuOpen = true;
         Pump(400);
@@ -1378,6 +1384,277 @@ internal static class Program
         return target;
     }
 
+    /// <summary>
+    /// 右键菜单离屏截图：托盘菜单（系统浅色）+ 盒子右键菜单（浅色盒 / 深色盒），
+    /// 直接调用正式构建入口 BuildMenuForTest / BuildContextMenuForTest，保证测的是真实菜单。
+    /// </summary>
+    private static int MenuProbe()
+    {
+        var outDir = Path.Combine(Path.GetTempPath(), "tdb-menuprobe");
+        Directory.CreateDirectory(outDir);
+        // InitApplication 默认强制 Dark；这里切回 Custom，让盒子用各自 BackColor、托盘跟随系统浅色
+        ThemeService.SetMode(ThemeMode.Custom);
+
+        using var sandbox = new Sandbox();
+        var (config, store) = sandbox.Build();
+
+        var lightBox = config.Boxes[0];
+        lightBox.BackColor = "#DCE8D6";
+        lightBox.Opacity = 0.85;
+        var lightWin = new BoxWindow(lightBox, config, store);
+        var lightMenu = lightWin.BuildContextMenuForTest();
+        RenderMenuShot(lightMenu, Path.Combine(outDir, "box-menu-light.png"),
+            System.Drawing.Color.FromArgb(0x9F, 0xB8, 0x62), System.Drawing.Color.FromArgb(0x86, 0xA4, 0x52));
+
+        // 打开真实菜单并展开「展示方式」子菜单：验证二级 Popup 的材质、圆角、勾选态
+        lightMenu.Placement = System.Windows.Controls.Primitives.PlacementMode.Absolute;
+        lightMenu.HorizontalOffset = 60;
+        lightMenu.VerticalOffset = 60;
+        lightMenu.IsOpen = true;
+        Pump(250);
+        var modeItem = lightMenu.Items.OfType<MenuItem>().FirstOrDefault(m => (m.Header as string) == "展示方式");
+        if (modeItem != null)
+        {
+            modeItem.IsSubmenuOpen = true;
+            Pump(350);
+            if (modeItem.Template?.FindName("PART_Popup", modeItem) is Popup popup
+                && popup.Child is FrameworkElement child && child.ActualWidth > 1)
+            {
+                RenderElementShot(child, Path.Combine(outDir, "box-submenu.png"),
+                    System.Drawing.Color.FromArgb(0x9F, 0xB8, 0x62), System.Drawing.Color.FromArgb(0x86, 0xA4, 0x52));
+            }
+            else
+            {
+                Console.WriteLine("  WARN：子菜单 Popup 未展开或没有内容");
+            }
+            modeItem.IsSubmenuOpen = false;
+        }
+        lightMenu.IsOpen = false;
+        Pump(120);
+
+        var darkBox = config.Boxes[1];
+        darkBox.BackColor = "#1F2A30";
+        darkBox.Opacity = 0.85;
+        var darkWin = new BoxWindow(darkBox, config, store);
+        var darkMenu = darkWin.BuildContextMenuForTest();
+        RenderMenuShot(darkMenu, Path.Combine(outDir, "box-menu-dark.png"),
+            System.Drawing.Color.FromArgb(0x1B, 0x22, 0x2C), System.Drawing.Color.FromArgb(0x2A, 0x33, 0x40));
+
+        using var tray = new TrayService();
+        var trayMenu = tray.BuildMenuForTest();
+        RenderMenuShot(trayMenu, Path.Combine(outDir, "tray-menu.png"),
+            System.Drawing.Color.FromArgb(0x9F, 0xB8, 0x62), System.Drawing.Color.FromArgb(0x86, 0xA4, 0x52));
+
+        Console.WriteLine($"菜单截图已写入 {outDir}");
+        return 0;
+    }
+
+    private static void RenderElementShot(FrameworkElement el, string path, System.Drawing.Color top, System.Drawing.Color bottom)
+    {
+        el.UpdateLayout();
+        int w = (int)Math.Ceiling(el.ActualWidth), h = (int)Math.Ceiling(el.ActualHeight);
+        if (w < 4 || h < 4) return;
+        var rtb = new RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
+        rtb.Render(el);
+        int pad = 24;
+        using var bmp = new Bitmap(w + pad * 2, h + pad * 2, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            using var bg = new LinearGradientBrush(new Rectangle(0, 0, bmp.Width, bmp.Height), top, bottom,
+                LinearGradientMode.Vertical);
+            g.FillRectangle(bg, 0, 0, bmp.Width, bmp.Height);
+            using var ms = new MemoryStream();
+            var enc = new PngBitmapEncoder();
+            enc.Frames.Add(BitmapFrame.Create(rtb));
+            enc.Save(ms);
+            ms.Position = 0;
+            using var fg = new Bitmap(ms);
+            g.DrawImage(fg, pad, pad, fg.Width, fg.Height);
+        }
+        bmp.Save(path, ImageFormat.Png);
+        Console.WriteLine($"  {Path.GetFileName(path)}  {w}×{h}");
+    }
+
+    private static void RenderMenuShot(ContextMenu menu, string path, System.Drawing.Color top, System.Drawing.Color bottom)
+    {
+        menu.Measure(new Size(600, 900));
+        var size = menu.DesiredSize;
+        if (size.Width < 10 || size.Height < 10) size = new Size(240, 400);
+        menu.Arrange(new Rect(0, 0, size.Width, size.Height));
+        menu.UpdateLayout();
+
+        var rtb = new RenderTargetBitmap((int)Math.Ceiling(size.Width), (int)Math.Ceiling(size.Height),
+            96, 96, PixelFormats.Pbgra32);
+        rtb.Render(menu);
+        int pad = 28;
+        int w = (int)Math.Ceiling(size.Width) + pad * 2;
+        int h = (int)Math.Ceiling(size.Height) + pad * 2;
+        using var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            using var bg = new LinearGradientBrush(new Rectangle(0, 0, w, h), top, bottom,
+                LinearGradientMode.Vertical);
+            g.FillRectangle(bg, 0, 0, w, h);
+
+            using var ms = new MemoryStream();
+            var enc = new PngBitmapEncoder();
+            enc.Frames.Add(BitmapFrame.Create(rtb));
+            enc.Save(ms);
+            ms.Position = 0;
+            using var fg = new Bitmap(ms);
+            g.DrawImage(fg, pad, pad, fg.Width, fg.Height);
+        }
+        bmp.Save(path, ImageFormat.Png);
+        Console.WriteLine($"  {Path.GetFileName(path)}  {w}×{h}（菜单 {size.Width:0}×{size.Height:0}）");
+
+    }
+
+    /// <summary>
+    /// 真实窗口拖动回归：
+    /// 1) 几何/交互：把 A 拖过 B、拖到屏幕四边，逐帧断言 A 与 B 始终不重叠且不出工作区；
+    /// 2) 性能：在渲染帧回调里驱动同一套拖动路径（求解 + 单次 SetWindowPos），量帧间隔与单次调用耗时。
+    /// 走的是与正式拖动相同的 BoxWindow.TestBeginDrag / TestDragTo / TestEndDrag 路径。
+    /// </summary>
+    private static int DragTest()
+    {
+        using var sandbox = new Sandbox();
+        var (config, store) = sandbox.Build();
+        var boxA = config.Boxes[0];
+        var boxB = config.Boxes[1];
+        boxA.X = 120; boxA.Y = 160;
+        boxB.X = 560; boxB.Y = 160;
+
+        var a = new BoxWindow(boxA, config, store) { ShowActivated = false };
+        var b = new BoxWindow(boxB, config, store) { ShowActivated = false };
+        a.Show();
+        b.Show();
+        Pump(260);
+
+        // 固定到测试起点（Show 期间 Loaded 可能做过一次夹回工作区）
+        a.Left = boxA.X - BoxMetrics.ShadowPad;
+        a.Top = boxA.Y - BoxMetrics.ShadowPad;
+        b.Left = boxB.X - BoxMetrics.ShadowPad;
+        b.Top = boxB.Y - BoxMetrics.ShadowPad;
+        Pump(60);
+        boxA.X = a.Left + BoxMetrics.ShadowPad;
+        boxA.Y = a.Top + BoxMetrics.ShadowPad;
+
+        double pad = BoxMetrics.ShadowPad;
+        double dpi = VisualTreeHelper.GetDpi(a).PixelsPerDip;
+        var hwnd = new System.Windows.Interop.WindowInteropHelper(a).Handle;
+        var waPx = ScreenUtil.WorkAreaPx(hwnd);
+        var work = new BoxArea(waPx.X / dpi, waPx.Y / dpi, waPx.Width / dpi, waPx.Height / dpi);
+
+        double cw = a.ActualWidth - pad * 2, ch = a.ActualHeight - pad * 2;
+        double bw = b.ActualWidth - pad * 2, bh = b.ActualHeight - pad * 2;
+        var bBefore = BoxMetrics.CardRect(b);
+
+        double minX = work.X, maxX = Math.Max(minX, work.Right - cw);
+        double minY = work.Y, maxY = Math.Max(minY, work.Bottom - ch);
+
+        // 路径：从起点 → 穿过 B 到右边界 → 下边界 → 左边界 → 上边界 → 回到中间（含斜向/快速跳变）
+        var path = new List<(double X, double Y)>();
+        void Seg(double x0, double y0, double x1, double y1, int n)
+        {
+            for (int i = 1; i <= n; i++)
+                path.Add((x0 + (x1 - x0) * i / n, y0 + (y1 - y0) * i / n));
+        }
+        double sx = boxA.X, sy = boxA.Y;
+        Seg(sx, sy, maxX, sy, 48);
+        Seg(maxX, sy, maxX, maxY, 30);
+        Seg(maxX, maxY, minX, maxY, 48);
+        Seg(minX, maxY, minX, minY, 30);
+        Seg(minX, minY, (minX + maxX) / 2, (minY + maxY) / 2, 36);
+
+        int overlapFails = 0;
+        int boundsFails = 0;
+        string firstFail = "";
+        void Verify(int idx, double wantX, double wantY)
+        {
+            var ca = BoxMetrics.CardRect(a);
+            var cb = BoxMetrics.CardRect(b);
+            bool overlap = ca.Left < cb.Right - 0.5 && ca.Right > cb.Left + 0.5
+                           && ca.Top < cb.Bottom - 0.5 && ca.Bottom > cb.Top + 0.5;
+            if (overlap)
+            {
+                overlapFails++;
+                if (firstFail.Length == 0)
+                    firstFail = $"第 {idx} 步重叠：A={ca} B={cb} want=({wantX:0},{wantY:0})";
+            }
+            bool oob = ca.Left < work.X - 1.5 || ca.Top < work.Y - 1.5
+                       || ca.Right > work.Right + 1.5 || ca.Bottom > work.Bottom + 1.5;
+            if (oob)
+            {
+                boundsFails++;
+                if (firstFail.Length == 0)
+                    firstFail = $"第 {idx} 步越界：A={ca} work={work}";
+            }
+        }
+
+        a.TestBeginDrag();
+        var sw = new System.Diagnostics.Stopwatch();
+        var callMs = new List<double>(path.Count);
+
+        foreach (var (px, py) in path)
+        {
+            // 实际拖动时鼠标 DIP 目标会更靠近边界，这里直接传期望卡片位置（会被约束求解夹住）
+            sw.Restart();
+            a.TestDragTo(px, py);
+            callMs.Add(sw.Elapsed.TotalMilliseconds);
+        }
+        Verify(path.Count, 0, 0);
+
+        // 渲染帧节拍：在 Rendering 回调里推进拖动（与正式 OnDragFrame 同频）
+        var frames = new List<double>();
+        var swFrame = System.Diagnostics.Stopwatch.StartNew();
+        double lastFrame = 0;
+        int frame = 0;
+        EventHandler onRender = (_, _) =>
+        {
+            double t = swFrame.Elapsed.TotalMilliseconds;
+            if (lastFrame > 0) frames.Add(t - lastFrame);
+            lastFrame = t;
+            if (frame < path.Count)
+            {
+                var p = path[frame];
+                a.TestDragTo(p.X, p.Y);
+                Verify(path.Count + frame, p.X, p.Y);
+                frame++;
+            }
+        };
+        CompositionTarget.Rendering += onRender;
+        Pump(4500);
+        CompositionTarget.Rendering -= onRender;
+        a.TestEndDrag();
+        Pump(80);
+
+        var bAfter = BoxMetrics.CardRect(b);
+        bool bMoved = Math.Abs(bAfter.Left - bBefore.Left) > 0.5 || Math.Abs(bAfter.Top - bBefore.Top) > 0.5;
+        var caEnd = BoxMetrics.CardRect(a);
+        bool configSynced = Math.Abs(boxA.X - caEnd.Left) < 1.0 && Math.Abs(boxA.Y - caEnd.Top) < 1.0;
+
+        callMs.Sort();
+        double callAvg = callMs.Count > 0 ? callMs.Average() : 0;
+        double callP95 = callMs.Count > 0 ? callMs[(int)Math.Min(callMs.Count - 1, callMs.Count * 0.95)] : 0;
+        double callMax = callMs.Count > 0 ? callMs[^1] : 0;
+
+        frames.Sort();
+        double frameAvg = frames.Count > 0 ? frames.Average() : 0;
+        double frameP95 = frames.Count > 0 ? frames[(int)Math.Min(frames.Count - 1, frames.Count * 0.95)] : 0;
+        double frameMax = frames.Count > 0 ? frames[^1] : 0;
+        int dropped = frames.Count(g => g > 33);
+
+        Console.WriteLine($"  路径 {path.Count} 步、渲染帧 {frames.Count} 帧；重叠失败 {overlapFails}、越界失败 {boundsFails}、B 被挪动={bMoved}、配置同步={configSynced}");
+        Console.WriteLine($"  单步求解+移动：平均 {callAvg:0.00}ms p95 {callP95:0.00}ms 最大 {callMax:0.00}ms");
+        Console.WriteLine($"  拖动帧间隔：平均 {frameAvg:0.0}ms p95 {frameP95:0.0}ms 最大 {frameMax:0.0}ms 掉帧(>33ms)={dropped}");
+        if (firstFail.Length > 0) Console.WriteLine($"  首个失败：{firstFail}");
+        Console.WriteLine($"  末位置：A={caEnd} work={work}");
+
+        bool ok = overlapFails == 0 && boundsFails == 0 && !bMoved && configSynced;
+        Console.WriteLine(ok ? "PASS：拖动全程无重叠、未越界、邻盒未动、配置同步" : "FAIL：拖动约束验证未通过");
+        return ok ? 0 : 1;
+    }
+
     /// <summary>跑一小段消息循环：图标是异步提取的，不抽时间它们不会出现。</summary>
     private static void Pump(int milliseconds)
     {
@@ -1628,3 +1905,4 @@ internal static class Program
         }
     }
 }
+

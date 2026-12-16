@@ -16,7 +16,9 @@ namespace ToniaDeskBox.Services;
 public static class IconService
 {
     private const int IconSize = 96;
-    private const int CacheLimit = 800;
+    // 96px ARGB 图标约 36KB/张：上限压到 320 张（≈11MB），面板按需再提取，
+    // 避免大桌面/大目录把几百张位图长期常驻在工作集里
+    private const int CacheLimit = 320;
     private const uint SiigbfBiggersizeOk = 0x00000004;
 
     private static readonly ConcurrentDictionary<string, ImageSource> Cache =

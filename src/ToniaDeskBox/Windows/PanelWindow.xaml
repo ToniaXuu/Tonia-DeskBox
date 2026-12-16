@@ -57,23 +57,30 @@
 
     <!-- 外圈透明边距给投影留渲染空间（分层窗口 alpha=0 区域天然点击穿透） -->
     <Grid x:Name="OuterGrid" Margin="18">
-        <!-- 投影层：只放纯色矩形，不含任何文字/图标。
-             Effect 会把整棵子树栅格化成中间位图，挂在内容容器上会让文字二次采样发虚。
-             背景是半透明的，避免变成不透明背板把「透明底色」堵死。 -->
-        <Border x:Name="ShadowCaster" CornerRadius="14" Background="{DynamicResource Theme.ShadowFill}">
-            <Border.Effect>
-                <DropShadowEffect BlurRadius="18" ShadowDepth="4" Direction="270"
-                                  Opacity="0.5" Color="#000000"/>
-            </Border.Effect>
-        </Border>
+        <!-- 投影层：与 BoxWindow 同构 —— 纯黑实心被 ShadowHost 裁掉卡片矩形、
+             只留投到卡片外的模糊阴影；卡片本身由底色层与高光膜绘制。
+             参数与盒子一致（blur 12 / depth 2 / opacity 0.38），两块卡片并排时阴影深浅相同。 -->
+        <Grid x:Name="ShadowHost" IsHitTestVisible="False">
+            <Border x:Name="ShadowCaster" CornerRadius="14" Background="#000000">
+                <Border.Effect>
+                    <DropShadowEffect BlurRadius="12" ShadowDepth="2" Direction="270"
+                                      Opacity="0.38" Color="#000000"/>
+                </Border.Effect>
+            </Border>
+        </Grid>
 
-        <!-- 内容层：独立、无 Effect，文字走正常渲染路径 -->
+        <!-- 底色层与高光膜独立铺满卡片矩形（OuterGrid 去掉 18px 投影留白后正好是卡片矩形），
+             与 BoxWindow 的 CardTint / SurfaceSheen 逐层对齐，面板和盒子才是同一种材质。 -->
+        <Border x:Name="CardTint" CornerRadius="14" Background="{DynamicResource Theme.Surface}" IsHitTestVisible="False"/>
+        <Border x:Name="SurfaceSheen" CornerRadius="14" Background="{DynamicResource Theme.Sheen}" IsHitTestVisible="False"/>
+
+        <!-- 内容层：独立、无 Effect，文字走正常渲染路径。
+             背景与描边都透明：底色归 CardTint，边线归 CardOutline 一笔画（含箭头凸起） -->
         <Border x:Name="Root" MinWidth="230"
-                Background="{DynamicResource Theme.Surface}"
+                Background="Transparent"
                 CornerRadius="14"
                 Padding="12,10"
-                BorderThickness="1"
-                BorderBrush="{DynamicResource Theme.Border}">
+                BorderThickness="0">
             <Grid>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
@@ -321,10 +328,20 @@
              放在内容层之外、投影留白之内 —— Canvas 不裁剪子元素，所以能伸出内容区，
              又因为它在 OuterGrid 里，缩放动画时会跟面板一起变换（锚点正好是盒子方向）。 -->
         <Canvas x:Name="PointerLayer" IsHitTestVisible="False">
+            <!-- 箭头只画填充两层料（SurfaceBottom + SheenBottom）；边线归 CardOutline 一笔画 -->
             <Path x:Name="PointerFill" Visibility="Collapsed"
-                  Fill="{DynamicResource Theme.Surface}"/>
-            <Path x:Name="PointerEdge" Visibility="Collapsed" StrokeThickness="1"
-                  Stroke="{DynamicResource Theme.Border}"/>
+                  Fill="{DynamicResource Theme.SurfaceBottom}"/>
+            <Path x:Name="PointerSheen" Visibility="Collapsed"
+                  Fill="{DynamicResource Theme.SheenBottom}"/>
+            <!-- 卡片整体轮廓：圆角矩形与箭头凸起一笔画出，边线在接缝处天然连续——
+                 没有横穿箭头根部的横线，也不存在粗细/颜色对不上的第二条边线。
+                 放在 Canvas 里而不是 Grid：Canvas 测量尺寸恒为 0，Path 的几何包围盒
+                 （比卡片高一个箭头）不会反过来把 SizeToContent 的窗口撑大造成正反馈循环；
+                 声明在填充之后，边线画在填充之上 -->
+            <Path x:Name="CardOutline" Canvas.Left="0" Canvas.Top="0"
+                  StrokeThickness="0.5"
+                  Stroke="{DynamicResource Theme.Border}"
+                  StrokeLineJoin="Round"/>
         </Canvas>
     </Grid>
 </Window>

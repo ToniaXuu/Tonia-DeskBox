@@ -15,6 +15,17 @@ public static class ThemeKeys
     public const string SurfaceHover = "Theme.SurfaceHover";
     public const string SurfaceDrop = "Theme.SurfaceDrop";
     public const string SurfaceSolid = "Theme.SurfaceSolid";
+    /// <summary>表面高光膜：叠在底色之上、内容之下的白色渐变（顶部亮 → 底部弱），
+    /// 模拟玻璃/亚克力迎着光的乳白通透感；不改变底色与透明度设置。</summary>
+    public const string Sheen = "Theme.Sheen";
+    public const string SheenHover = "Theme.SheenHover";
+    public const string SheenDrop = "Theme.SheenDrop";
+    /// <summary>表面/高光/边线三组垂直渐变的「底部档」固色。
+    /// 面板的气泡箭头长在卡片下缘，必须用底部档的纯色绘制——
+    /// 若直接用渐变，渐变会在箭头 12px 的小盒里重新展开，箭头就比卡片底部亮一截，看着像贴上去的。</summary>
+    public const string SurfaceBottom = "Theme.SurfaceBottom";
+    public const string SheenBottom = "Theme.SheenBottom";
+    public const string BorderBottom = "Theme.BorderBottom";
     public const string ShadowFill = "Theme.ShadowFill";
     public const string Border = "Theme.Border";
     public const string BorderHover = "Theme.BorderHover";
@@ -42,6 +53,10 @@ public static class ThemeKeys
     public const string Ring = "Theme.Ring";
     public const string ScrollThumb = "Theme.ScrollThumb";
     public const string DashStroke = "Theme.DashStroke";
+
+    /// <summary>右键菜单卡片圆角（与所属盒子的圆角一致）与菜单项圆角（卡片圆角内收 4px）。</summary>
+    public const string MenuCorner = "Theme.MenuCorner";
+    public const string MenuItemCorner = "Theme.MenuItemCorner";
 }
 
 /// <summary>
@@ -62,6 +77,7 @@ public sealed class AppearanceTheme
     private static readonly string[] SolidKeys =
     {
         ThemeKeys.SurfaceSolid, ThemeKeys.ShadowFill,
+        ThemeKeys.SurfaceBottom, ThemeKeys.SheenBottom, ThemeKeys.BorderBottom,
         ThemeKeys.Text, ThemeKeys.TextSecondary, ThemeKeys.TextMuted, ThemeKeys.TextDisabled,
         ThemeKeys.Icon, ThemeKeys.Fill, ThemeKeys.FillHover, ThemeKeys.FillStrong, ThemeKeys.FillSunken,
         ThemeKeys.Divider, ThemeKeys.TitleBar,
@@ -73,6 +89,7 @@ public sealed class AppearanceTheme
     private static readonly string[] GradientKeys =
     {
         ThemeKeys.Surface, ThemeKeys.SurfaceHover, ThemeKeys.SurfaceDrop,
+        ThemeKeys.Sheen, ThemeKeys.SheenHover, ThemeKeys.SheenDrop,
         ThemeKeys.Border, ThemeKeys.BorderHover, ThemeKeys.BorderDrop,
     };
 
@@ -102,6 +119,15 @@ public sealed class AppearanceTheme
             _target[key] = new SolidColorBrush(Colors.Transparent);
         foreach (var key in GradientKeys)
             _target[key] = MakeGradient(Colors.Transparent, Colors.Transparent);
+        SetMenuCorner(8);
+    }
+
+    /// <summary>菜单卡片/菜单项圆角跟随盒子样式：直角盒子对应直角菜单。</summary>
+    public void SetMenuCorner(double radius)
+    {
+        radius = double.IsNaN(radius) || double.IsInfinity(radius) ? 8 : Math.Clamp(radius, 0, 24);
+        _target[ThemeKeys.MenuCorner] = new CornerRadius(radius);
+        _target[ThemeKeys.MenuItemCorner] = new CornerRadius(Math.Min(10, Math.Max(0, radius - 4)));
     }
 
     public Brush BrushOf(string key) => (Brush)_target[key];
@@ -124,13 +150,24 @@ public sealed class AppearanceTheme
     public static AppearanceTheme AttachMenu(ContextMenu menu, BoxConfig box,
         double minAlpha = 0, Window? owner = null)
     {
-        var theme = Attach(menu);
         // 菜单不透明度是独立设置：直接用它自己的值，不再与盒子取 max。
         // 取 max 的话，滑杆在「盒子透明度以下」的整段都是死区——
         // 盒子默认 0.85、菜单默认 0.96，滑杆拖到 30% 也毫无变化。
-        theme.Update(ThemeService.ResolveColor(box.BackColor),
-            minAlpha > 0 ? minAlpha : box.Opacity, box.Name);
-        WatchMenuOverlap(menu, box, minAlpha, owner);
+        double opacity = minAlpha > 0 ? minAlpha : box.Opacity;
+        var theme = ApplyMenuTheme(menu, box, opacity);
+        WatchMenuOverlap(menu, box, owner);
+        return theme;
+    }
+
+    /// <summary>
+    /// 菜单与所属盒子共用同一套材质：半透明渐变底色 + 高光膜 + 渐变柔边 +
+    /// 盒子自己的圆角（直角盒子对应直角菜单）与同一颗分类强调色。
+    /// </summary>
+    private static AppearanceTheme ApplyMenuTheme(ContextMenu menu, BoxConfig box, double opacity)
+    {
+        var theme = Attach(menu);
+        theme.Update(ThemeService.ResolveColor(box.BackColor), opacity, box.Name);
+        theme.SetMenuCorner(box.Rounded ? box.CornerSize : 0);
         return theme;
     }
 
@@ -139,7 +176,7 @@ public sealed class AppearanceTheme
     /// 两层半透明叠在一起，底下的字会从菜单里透出来，两边都读不清。
     /// 只排除菜单所属的盒子：菜单本来就该盖在它上面。
     /// </summary>
-    private static void WatchMenuOverlap(ContextMenu menu, BoxConfig box, double minAlpha, Window? owner)
+    private static void WatchMenuOverlap(ContextMenu menu, BoxConfig box, Window? owner)
     {
         void Check(int attempt)
         {
@@ -153,7 +190,8 @@ public sealed class AppearanceTheme
                     return;
                 }
                 if (!OverlapsOtherCard(menu, owner)) return;
-                Attach(menu).Update(box, 1.0);
+                // 压住别的卡片时抬成全不透明（沿用同一套材质与圆角）
+                ApplyMenuTheme(menu, box, 1.0);
             }));
         }
 
@@ -196,7 +234,10 @@ public sealed class AppearanceTheme
                 // 正在缩回的面板不算压住：菜单弹出时旧面板刚好在收缩，会被误判成重叠
                 if (win is ToniaDeskBox.Windows.PanelWindow { IsClosing: true }) continue;
 
-                var other = new Rect(win.Left, win.Top, win.ActualWidth, win.ActualHeight);
+                // 盒子按可见卡片算：投影留白不算"压住"
+                var other = win is ToniaDeskBox.Windows.BoxWindow bw
+                    ? BoxMetrics.CardRect(bw)
+                    : new Rect(win.Left, win.Top, win.ActualWidth, win.ActualHeight);
                 var hit = Rect.Intersect(self, other);
                 // 只擦到几个像素（圆角、阴影贴边）不算重叠
                 if (!hit.IsEmpty && hit.Width > 6 && hit.Height > 6) return true;
@@ -231,6 +272,8 @@ public sealed class AppearanceTheme
         int bottomDelta = IsLight ? -6 : -6;
         SetGradient(ThemeKeys.Surface,
             WithAlpha(Lift(color, topDelta), a), WithAlpha(Lift(color, bottomDelta), a));
+        // 底部档固色：气泡箭头填充用，与卡片下缘的渐变值完全一致
+        SetSolid(ThemeKeys.SurfaceBottom, WithAlpha(Lift(color, bottomDelta), a));
         SetGradient(ThemeKeys.SurfaceHover,
             WithAlpha(Lift(color, IsLight ? topDelta - 14 : topDelta + 12), a),
             WithAlpha(Lift(color, IsLight ? bottomDelta - 10 : bottomDelta + 8), a));
@@ -238,6 +281,31 @@ public sealed class AppearanceTheme
             WithAlpha(Lift(color, IsLight ? topDelta - 20 : topDelta + 18), a),
             WithAlpha(Lift(color, IsLight ? bottomDelta - 16 : bottomDelta + 14), a));
         SetSolid(ThemeKeys.SurfaceSolid, WithAlpha(color, a));
+
+        // 高光膜：参考「浅色亚克力胶囊」的采样 —— 顶部约 28% 白、中部 12%、底部 16%，
+        // 叠在低透明度底色上就是「壁纸透出来但整体提亮、上亮下稳」的观感。
+        // hover / drop 只小幅加亮，避免交互时整张卡片突然发白。
+        // 参考 Win11 任务栏亚克力的实测：顶栏约 35% 亮光、向下平滑衰减到底部 24%，
+        // 不是「上亮 → 中间变暗 → 底部又回升」。亮光本身带一点暖绿（#EBFFC6），
+        // 抵消纯白叠加把低蓝通道拉灰、让绿色壁纸透出的饱和度掉档的问题。
+        // 深色主题必须大幅衰减：#202020 的底被 35% 暖白一叠就成了「灰白盒子」，
+        // Win11 深色任务栏的顶部亮光实测只有约 12%–17%，且没有中部回弹。
+        if (IsLight)
+        {
+            SetSheen(ThemeKeys.Sheen, 0x59, 0x4A, 0x3D);
+            SetSheen(ThemeKeys.SheenHover, 0x66, 0x56, 0x47);
+            SetSheen(ThemeKeys.SheenDrop, 0x73, 0x60, 0x52);
+        }
+        else
+        {
+            SetSheen(ThemeKeys.Sheen, 0x1A, 0x13, 0x0D);
+            SetSheen(ThemeKeys.SheenHover, 0x26, 0x1C, 0x14);
+            SetSheen(ThemeKeys.SheenDrop, 0x32, 0x26, 0x1C);
+        }
+        // 高光膜底部档固色：叠在箭头填充上，与卡片底部的高光强度一致
+        const byte SheenR = 0xEB, SheenG = 0xFF, SheenB = 0xC6;
+        SetSolid(ThemeKeys.SheenBottom,
+            Color.FromArgb(IsLight ? (byte)0x3D : (byte)0x0D, SheenR, SheenG, SheenB));
         // 投影层是半透明的，否则会变成不透明背板把「透明底色」堵死；
         // 它的 alpha 只用来给 DropShadowEffect 提供轮廓
         SetSolid(ThemeKeys.ShadowFill, WithAlpha(color, (byte)Math.Max(MinSurfaceAlpha, a * 0.55)));
@@ -280,10 +348,23 @@ public sealed class AppearanceTheme
                 (byte)(AccentColor.R * 0.62), (byte)(AccentColor.G * 0.62), (byte)(AccentColor.B * 0.62))
             : WithAlpha(AccentColor, 0x99));
 
-        SetGradient(ThemeKeys.Border,
-            IsLight ? Ink(0x59) : Wht(0x59), IsLight ? Ink(0x14) : Wht(0x14));
-        SetGradient(ThemeKeys.BorderHover,
-            IsLight ? Ink(0x99) : Wht(0xB3), IsLight ? Ink(0x40) : Wht(0x40));
+        // 镜面边缘对齐任务栏的实测：顶边是一条约 72% 白的亮线，左右与底边是
+        // 同一圈约 35%–42% 的柔白细线（不是四边一样亮，也不是上亮下没）。
+        // 用垂直三段：顶 0xB8 → 中 0x6B → 底 0x59，左右边跟着中段保持均匀柔白。
+        // 深色主题下白边等比压暗：亮盒子上的 72% 白线在 #202020 上会变成刺眼的
+        // 发光描边，深色任务栏的边缘实际只有约 25%–30% 的柔白。
+        if (IsLight)
+        {
+            SetGradient3(ThemeKeys.Border, Wht(0xB8), Wht(0x6B), Wht(0x59));
+            SetGradient3(ThemeKeys.BorderHover, Wht(0xE0), Wht(0x99), Wht(0x80));
+        }
+        else
+        {
+            SetGradient3(ThemeKeys.Border, Wht(0x52), Wht(0x36), Wht(0x2C));
+            SetGradient3(ThemeKeys.BorderHover, Wht(0x76), Wht(0x50), Wht(0x42));
+        }
+        // 边线底部档固色：箭头描边用，和卡片下缘那条边同亮度，接缝才不显形
+        SetSolid(ThemeKeys.BorderBottom, IsLight ? Wht(0x59) : Wht(0x2C));
         SetGradient(ThemeKeys.BorderDrop,
             WithAlpha(AccentColor, 0xE6), WithAlpha(AccentColor, 0x59));
 
@@ -307,6 +388,33 @@ public sealed class AppearanceTheme
         b.GradientStops.Add(new GradientStop(top, 0));
         b.GradientStops.Add(new GradientStop(bottom, 1));
         return b;
+    }
+
+    /// <summary>三段垂直渐变：顶部 / 中段 / 底部。边缘亮线和高光膜用它控制衰减曲线。</summary>
+    private static LinearGradientBrush MakeGradient3(Color top, Color mid, Color bottom)
+    {
+        var b = new LinearGradientBrush
+        {
+            StartPoint = new Point(0, 0),
+            EndPoint = new Point(0, 1),
+        };
+        b.GradientStops.Add(new GradientStop(top, 0));
+        b.GradientStops.Add(new GradientStop(mid, 0.5));
+        b.GradientStops.Add(new GradientStop(bottom, 1));
+        return b;
+    }
+
+    private void SetGradient3(string key, Color top, Color mid, Color bottom) =>
+        _target[key] = MakeGradient3(top, mid, bottom);
+
+    private void SetSheen(string key, byte topA, byte midA, byte bottomA)
+    {
+        // 暖绿白高光：纯白叠在绿色壁纸上会把蓝通道抬得过高、整体发灰
+        const byte R = 0xEB, G = 0xFF, B = 0xC6;
+        _target[key] = MakeGradient3(
+            Color.FromArgb(topA, R, G, B),
+            Color.FromArgb(midA, R, G, B),
+            Color.FromArgb(bottomA, R, G, B));
     }
 
     // sRGB 相对亮度：浅色色板（#FFFFFF / #F2F2F2 / #DCE3E8）落在 0.75 以上，

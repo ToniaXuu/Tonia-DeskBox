@@ -1,11 +1,8 @@
-using System.Diagnostics;
-using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Media;
-using ToniaDeskBox.Models;
 
 namespace ToniaDeskBox.Services;
 
@@ -13,15 +10,12 @@ namespace ToniaDeskBox.Services;
 /// 托盘图标 + 右键菜单。
 ///
 /// 图标走原生 <see cref="TrayIcon"/>（Shell_NotifyIcon），不再依赖 WinForms；
-/// 菜单仍是 WPF ContextMenu，与盒子 / 面板 / 设置窗口共用同一套 Theme.* 笔刷
-/// （WinForms ContextMenuStrip 无法套用应用主题）。
+/// 菜单是 WPF ContextMenu，与设置窗口共用同一套 Atrium 样式（SettingsStyles.xaml + S.* 笔刷），
+/// 深浅色跟随系统；盒子的半透明 Theme.* 外观不再用于托盘菜单。
 /// </summary>
 public class TrayService : IDisposable
 {
     private readonly TrayIcon _trayIcon;
-    private readonly AppConfig _config;
-    // 数据根可在设置里迁移，所以取实时值而不是构造时快照
-    private readonly Func<string> _dataRoot;
     private readonly Action<string>? _log;
     private byte[]? _appIcon;
     private int _beats;
@@ -36,18 +30,11 @@ public class TrayService : IDisposable
     public event Action? HideAllRequested;
     public event Action? TidyRequested;
     public event Action? RestoreRequested;
-    public event Action? AutoSortRequested;
-    public event Action<bool>? AutoStartToggled;
     public event Action? GlobalSettingsRequested;
-    public event Action? ExportRequested;
-    public event Action? UpdateRequested;
-    public event Action? ImportRequested;
     public event Action? ExitRequested;
 
-    public TrayService(AppConfig config, Func<string> dataRoot, Action<string>? log = null)
+    public TrayService(Action<string>? log = null)
     {
-        _config = config;
-        _dataRoot = dataRoot;
         _log = log;
 
         _trayIcon = new TrayIcon("Tonia-DeskBox")
@@ -106,67 +93,9 @@ public class TrayService : IDisposable
             _openMenu = null;
         }
 
-        var menu = new ContextMenu
-        {
-            PlacementTarget = GetMenuHost(),
-            Placement = PlacementMode.MousePoint,
-            FontFamily = new FontFamily("Microsoft YaHei UI"),
-            FontSize = 13,
-        };
-
-        // 托盘菜单没有「所属盒子」，跟随全局默认外观；没配过就取第一个盒子的外观
-        // 主题模式下底色由主题接管，所以还要过一层 ResolveColor
-        var (back, opacity) = ResolveAppearance();
-        AppearanceTheme.Attach(menu).Update(
-            ThemeService.ResolveColor(back), opacity, "托盘菜单",
-            // 不再夹 0.96：那个下限让滑杆 0~96 整段无效，和「菜单最低」的语义直接冲突
-            minAlpha: _config.Settings.MenuOpacity);
-
-        AddItem(menu, "新建盒子", () => NewBoxRequested?.Invoke());
-        AddItem(menu, "映射文件夹…", () => MapFolderRequested?.Invoke());
-        menu.Items.Add(new Separator());
-        AddItem(menu, "显示全部", () => ShowAllRequested?.Invoke());
-        AddItem(menu, "隐藏全部", () => HideAllRequested?.Invoke());
-        menu.Items.Add(new Separator());
-        AddItem(menu, "一键整理桌面…", () => TidyRequested?.Invoke());
-        AddItem(menu, "一键恢复桌面…", () => RestoreRequested?.Invoke());
-        AddItem(menu, "整理盒子", () => AutoSortRequested?.Invoke());
-        menu.Items.Add(new Separator());
-        AddItem(menu, "全局盒子设置…", () => GlobalSettingsRequested?.Invoke());
-
-        // 勾选状态以**注册表**为准，不用本对象里的状态位：
-        // 菜单是每次点开重建的，而"开机自启"的真实状态只有一处权威来源（Run 键）。
-        // 以前这里吃的是构造时抓的 bool 快照，于是点开 → 勾上 → 再点开又是空的。
-        var miAuto = AddItem(menu, "开机自启", null);
-        miAuto.IsCheckable = true;
-        miAuto.IsChecked = AutoStartService.IsEnabled();
-        miAuto.Click += (_, _) =>
-        {
-            // 勾选已经被 WPF 翻转成「用户想要的那个值」，交给 App 去写注册表
-            AutoStartToggled?.Invoke(miAuto.IsChecked);
-            // 写完回读：写失败（组策略 / 安全软件拦截）时，界面上的勾不能替系统说谎
-            miAuto.IsChecked = AutoStartService.IsEnabled();
-        };
-
-        AddItem(menu, "打开数据目录", () =>
-        {
-            var dir = _dataRoot();
-            try
-            {
-                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                Process.Start("explorer.exe", dir);
-            }
-            catch
-            {
-                // 外置盘被拔掉等情况：不弹窗打断，用户可在设置里看到实际路径
-            }
-        });
-        AddItem(menu, "导出备份（Zip）…", () => ExportRequested?.Invoke());
-        AddItem(menu, "导入备份（Zip）…", () => ImportRequested?.Invoke());
-        menu.Items.Add(new Separator());
-        AddItem(menu, "检查更新…", () => UpdateRequested?.Invoke());
-        menu.Items.Add(new Separator());
-        AddItem(menu, "退出", () => ExitRequested?.Invoke());
+        var menu = BuildMenu();
+        menu.PlacementTarget = GetMenuHost();
+        menu.Placement = PlacementMode.MousePoint;
 
         _openMenu = menu;
         menu.Closed += (_, _) =>
@@ -179,6 +108,107 @@ public class TrayService : IDisposable
         _prevForeground = GetForegroundWindow();
         _menuHost?.Activate();
         menu.IsOpen = true;
+    }
+
+    /// <summary>离屏截图 / 回归用：构建与托盘右键完全相同的一份菜单（不弹出）。</summary>
+    internal ContextMenu BuildMenuForTest() => BuildMenu();
+
+    private ContextMenu BuildMenu()
+    {
+        var menu = new ContextMenu();
+
+        // 托盘菜单与设置窗口同一套 Atrium 外观：S.* 笔刷 + 圆角玻璃卡片 + 强调色悬停。
+        // 深浅色跟随系统（ThemeService.LightForIcons），不再跟随盒子的半透明底色。
+        menu.Resources.MergedDictionaries.Add(new ResourceDictionary
+        {
+            Source = new Uri("pack://application:,,,/ToniaDeskBox;component/Windows/SettingsStyles.xaml"),
+        });
+        SettingsPalette.Apply(menu.Resources);
+        menu.Style = (Style)menu.Resources["AtriumContextMenuStyle"];
+
+        // 顶部品牌头：图标底托 + 应用名 + 右侧版本号，只展示不可命中
+        menu.Items.Add(BuildHeader(menu));
+        AddSeparator(menu);
+
+        // 托盘只保留「高频动作 + 设置入口 + 退出」；低频管理项（开机自启、数据目录、
+        // 备份、更新）与「整理盒子」统一收纳进外观设置，见外观设置的对应页面。
+        AddItem(menu, "新建盒子", "plus", () => NewBoxRequested?.Invoke());
+        AddItem(menu, "映射文件夹…", "folder-plus", () => MapFolderRequested?.Invoke());
+        AddSeparator(menu);
+        AddItem(menu, "显示全部", "eye", () => ShowAllRequested?.Invoke());
+        AddItem(menu, "隐藏全部", "eye-off", () => HideAllRequested?.Invoke());
+        AddSeparator(menu);
+        AddItem(menu, "一键整理桌面…", "tidy", () => TidyRequested?.Invoke());
+        AddItem(menu, "一键恢复桌面…", "restore", () => RestoreRequested?.Invoke());
+        AddSeparator(menu);
+        AddItem(menu, "外观设置…", "settings", () => GlobalSettingsRequested?.Invoke());
+        AddSeparator(menu);
+        AddItem(menu, "退出", "exit", () => ExitRequested?.Invoke(), danger: true);
+
+        return menu;
+    }
+
+    private static FrameworkElement BuildHeader(ContextMenu menu)
+    {
+        var grid = new Grid
+        {
+            Margin = new Thickness(7, 6, 7, 5),
+            IsHitTestVisible = false,
+        };
+        // 不用 Star 列：垂直 StackPanel 里 Star 会吃满可用宽度，把菜单整体撑宽。
+        // 三列都按内容自动宽度，右侧版本号与标题之间留固定呼吸距。
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var tile = new Border
+        {
+            Width = 30,
+            Height = 30,
+            CornerRadius = new CornerRadius(9),
+            Background = (Brush)menu.Resources["S.MenuIconTile"],
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        if (menu.TryFindResource("AppIcon") is ImageSource icon)
+        {
+            var image = new Image
+            {
+                Source = icon,
+                Width = 18,
+                Height = 18,
+                Stretch = Stretch.Uniform,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.HighQuality);
+            tile.Child = image;
+        }
+        grid.Children.Add(tile);
+
+        var title = new TextBlock
+        {
+            Text = "Tonia DeskBox",
+            FontSize = 13,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = (Brush)menu.Resources["S.Ink"],
+            Margin = new Thickness(10, 0, 10, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetColumn(title, 1);
+        grid.Children.Add(title);
+
+        var version = new TextBlock
+        {
+            Text = $"v{UpdateService.CurrentVersion}",
+            FontSize = 10.5,
+            Foreground = (Brush)menu.Resources["S.Ink3"],
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(14, 0, 1, 2),
+        };
+        Grid.SetColumn(version, 2);
+        grid.Children.Add(version);
+
+        return grid;
     }
 
     // 1×1 全透明宿主：不出现在任务栏/Alt+Tab，只作为菜单的 PlacementTarget 与宿主窗口
@@ -203,20 +233,22 @@ public class TrayService : IDisposable
         return _menuHost;
     }
 
-    private static MenuItem AddItem(ContextMenu menu, string header, Action? action)
+    private MenuItem AddItem(ContextMenu menu, string header, string icon, Action? action, bool danger = false)
     {
-        var mi = new MenuItem { Header = header };
+        var mi = new MenuItem
+        {
+            Header = header,
+            Icon = MenuIcons.Create(icon, "S.Ink"),
+            Style = (Style)menu.Resources["AtriumMenuItemStyle"],
+        };
+        if (danger) mi.Tag = "danger";
         if (action != null) mi.Click += (_, _) => action();
         menu.Items.Add(mi);
         return mi;
     }
 
-    private (string BackColor, double Opacity) ResolveAppearance()
-    {
-        if (_config.Settings.Global is { } g) return (g.BackColor, g.Opacity);
-        if (_config.Boxes.FirstOrDefault() is { } b) return (b.BackColor, b.Opacity);
-        return (AppearanceTheme.DefaultBackColor, AppearanceTheme.DefaultOpacity);
-    }
+    private void AddSeparator(ContextMenu menu) =>
+        menu.Items.Add(new Separator { Style = (Style)menu.Resources["AtriumMenuSeparatorStyle"] });
 
     // 菜单收起后把前台还给调用前的窗口，避免焦点停在这个 1×1 透明宿主上
     private void RestoreForeground()

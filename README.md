@@ -50,8 +50,8 @@ dotnet publish src/ToniaDeskBox/ToniaDeskBox.csproj -c Release -r win-x64 --self
 
 ```bash
 winget install JRSoftware.InnoSetup            # 只需一次
-ISCC.exe installer\ToniaDeskBox.iss /DAppVersion=0.3.4
-# → dist/ToniaDeskBox-Setup-0.3.4.exe
+ISCC.exe installer\ToniaDeskBox.iss /DAppVersion=0.3.6
+# → dist/ToniaDeskBox-Setup-0.3.6.exe
 ```
 
 安装包是**每用户安装**（`%LOCALAPPDATA%\Programs\Tonia-DeskBox`，不弹 UAC），
@@ -62,7 +62,7 @@ ISCC.exe installer\ToniaDeskBox.iss /DAppVersion=0.3.4
 程序查的是 **GitHub Releases 的最新一条**（公开仓库，匿名可读，不需要令牌）。发版只有一步：
 
 ```bash
-git tag v0.3.4 && git push origin v0.3.4
+git tag v0.3.6 && git push origin v0.3.6
 ```
 
 推 tag 触发 `.github/workflows/release.yml`：按 tag 推导版本号 → 发布 self-contained 单文件 →

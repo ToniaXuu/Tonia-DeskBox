@@ -36,6 +36,7 @@ internal static class Program
         DisplayModeTests.Run();
         TidyRestoreTests.Run();
         BoxPlacementTests.Run();
+        DragConstraintTests.Run();
         DesktopLayerTests.Run();
 
         Console.WriteLine(new string('=', 60));
@@ -1030,6 +1031,209 @@ internal static class BoxPlacementTests
             Program.Equal("文档", emptied[0], "被清理的盒子名");
             Program.Check(File.Exists(Path.Combine(boxImg, "会被跳过.txt")),
                 "恢复被跳过的盒子必须原样保留");
+        });
+    }
+}
+
+/// <summary>
+/// 拖动 与 调整大小 的碰撞/边界约束（纯几何，不依赖窗口）。
+/// 旧的实现顺序是"先推出重叠，最后再夹回工作区"，边界附近会被夹回邻盒里造成二次重叠；
+/// 这里覆盖：贴边停靠、越过中点不翻面、边界夹回不重叠、沿边滑动、随机拖拽全程不重叠、
+/// 贴盒吸附必须合法、调整大小被邻盒/边界限制、旧布局重叠修复。
+/// </summary>
+internal static class DragConstraintTests
+{
+    private const double Gap = 12;
+    private static readonly BoxArea Work = new(0, 0, 1280, 800);
+
+    public static void Run()
+    {
+        Console.WriteLine("\n[拖动约束 / 防重叠 / 缩放约束]");
+
+        Program.Case("空白桌面：期望位置原样通过，越界则钳回工作区", () =>
+        {
+            var a = DragConstraintService.ResolveDrag(200, 150, 200, 150, 200, 100, Work,
+                Array.Empty<BoxArea>(), Gap);
+            Program.Equal(200.0, a.X, "X 不变");
+            Program.Equal(150.0, a.Y, "Y 不变");
+
+            var b = DragConstraintService.ResolveDrag(-500, 900, 200, 150, 200, 100, Work,
+                Array.Empty<BoxArea>(), Gap);
+            Program.Equal(0.0, b.X, "贴左界");
+            Program.Equal(700.0, b.Y, "贴下界");
+        });
+
+        Program.Case("拖向邻盒：停在 Gap 外，不压上去", () =>
+        {
+            var obstacle = new BoxArea(400, 200, 200, 100);
+            var obstacles = new[] { obstacle };
+            double x = 100, y = 200;
+            for (int i = 0; i < 60; i++)
+            {
+                var next = DragConstraintService.ResolveDrag(x + 10, y, x, y, 200, 100, Work, obstacles, Gap);
+                var card = new BoxArea(next.X, next.Y, 200, 100);
+                Program.Check(!card.Overlaps(obstacle, Gap), $"第 {i} 步压到了邻盒");
+                x = next.X;
+                y = next.Y;
+            }
+            Program.Equal(400 - Gap - 200, x, "停在邻盒左侧 Gap 处");
+        });
+
+        Program.Case("越过邻盒中点也不会翻到另一侧（稳定贴边）", () =>
+        {
+            var obstacle = new BoxArea(400, 200, 200, 100);
+            var obstacles = new[] { obstacle };
+            var r = DragConstraintService.ResolveDrag(560, 210, 180, 200, 200, 100, Work, obstacles, Gap);
+            var card = new BoxArea(r.X, r.Y, 200, 100);
+            Program.Check(!card.Overlaps(obstacle, Gap), "不得与邻盒重叠");
+            Program.Check(r.X <= 400 - Gap - 200 + 0.5, $"应从左侧推回而不是翻到右侧（实际 x={r.X:0}）");
+        });
+
+        Program.Case("贴近屏幕右缘的邻盒：推出后不会被边界夹回重叠", () =>
+        {
+            var obstacle = new BoxArea(1080, 100, 200, 120);
+            var obstacles = new[] { obstacle };
+            var r = DragConstraintService.ResolveDrag(1150, 100, 860, 100, 200, 120, Work, obstacles, Gap);
+            var card = new BoxArea(r.X, r.Y, 200, 120);
+            Program.Check(!card.Overlaps(obstacle, Gap), "边界夹回后仍不得重叠");
+            Program.Check(r.X >= -0.5 && r.X + 200 <= Work.Right + 0.5, "必须留在工作区内");
+            Program.Check(r.Y >= -0.5 && r.Y + 120 <= Work.Bottom + 0.5, "必须留在工作区内");
+        });
+
+        Program.Case("贴底的邻盒：从上方拖入时不被下边界夹回重叠", () =>
+        {
+            var obstacle = new BoxArea(100, 680, 200, 120);
+            var obstacles = new[] { obstacle };
+            var r = DragConstraintService.ResolveDrag(120, 720, 120, 500, 200, 120, Work, obstacles, Gap);
+            var card = new BoxArea(r.X, r.Y, 200, 120);
+            Program.Check(!card.Overlaps(obstacle, Gap), "边界与邻盒之间不得重叠");
+            Program.Check(card.Bottom <= Work.Bottom + 0.5, "不得超出下边界");
+        });
+
+        Program.Case("对角拖动贴着邻盒时仍可沿另一轴滑动（不锁死）", () =>
+        {
+            var obstacle = new BoxArea(400, 200, 200, 100);
+            var obstacles = new[] { obstacle };
+            double x = 400 - Gap - 200, y = 200;
+            for (int i = 0; i < 20; i++)
+            {
+                var next = DragConstraintService.ResolveDrag(x + 4, y + 4, x, y, 200, 100, Work, obstacles, Gap);
+                var card = new BoxArea(next.X, next.Y, 200, 100);
+                Program.Check(!card.Overlaps(obstacle, Gap), $"第 {i} 步重叠");
+                x = next.X;
+                y = next.Y;
+            }
+            Program.Check(y > 200 + 40, $"应能沿邻盒左侧向下滑动（实际 y={y:0}）");
+        });
+
+        Program.Case("随机游走 2000 步：任意时刻、任意盒子对都不重叠", () =>
+        {
+            var rng = new Random(20261216);
+            var boxes = new List<BoxArea>
+            {
+                new(100, 100, 200, 100),
+                new(400, 160, 220, 110),
+                new(700, 90, 180, 120),
+                new(300, 400, 240, 90),
+            };
+            int moving = 0;
+            double x = boxes[0].X, y = boxes[0].Y;
+            for (int step = 0; step < 2000; step++)
+            {
+                double dx = (rng.NextDouble() * 2 - 1) * 80;
+                double dy = (rng.NextDouble() * 2 - 1) * 80;
+                var obstacles = boxes
+                    .Where((_, i) => i != moving)
+                    .Select(b => new BoxArea(b.X, b.Y, b.W, b.H))
+                    .ToArray();
+                var next = DragConstraintService.ResolveDrag(x + dx, y + dy, x, y, 200, 100, Work, obstacles, Gap);
+                Program.Check(!DragConstraintService.Collides(next.X, next.Y, 200, 100, obstacles, Gap),
+                    $"第 {step} 步撞上邻盒");
+                Program.Check(next.X >= -0.5 && next.Y >= -0.5 &&
+                              next.X + 200 <= Work.Right + 0.5 && next.Y + 100 <= Work.Bottom + 0.5,
+                    $"第 {step} 步越界");
+                x = next.X;
+                y = next.Y;
+                boxes[moving] = new BoxArea(x, y, 200, 100);
+                if (step % 400 == 399)
+                {
+                    moving = (moving + 1) % boxes.Count;
+                    var m = boxes[moving];
+                    x = m.X;
+                    y = m.Y;
+                }
+            }
+        });
+
+        Program.Case("贴盒吸附：合法的吸附仍生效，会撞盒的吸附被拒绝", () =>
+        {
+            var obstacle = new BoxArea(400, 200, 200, 100);
+            var obstacles = new[] { obstacle };
+            // 左侧缝隙 20 → 吸附到 Gap 12 并纵向对齐
+            var snapped = SnapService.ComputeDragPosition(180, 210, 180, 210, 200, 100, Work, obstacles);
+            Program.Check(Math.Abs(snapped.X - (400 - Gap - 200)) < 0.01,
+                $"应吸附到邻盒左侧 Gap 处（实际 x={snapped.X:0.0}）");
+            Program.Check(Math.Abs(snapped.Y - 200) < 0.01, $"应水平对齐（实际 y={snapped.Y:0.0}）");
+
+            // 两个上下紧贴的邻盒：靠近上方盒子的吸附/左对齐若会压到下方盒子则不得采用
+            var stacked = new[]
+            {
+                new BoxArea(400, 200, 200, 100),
+                new BoxArea(400, 312, 200, 100),
+            };
+            var r = SnapService.ComputeDragPosition(400, 206, 180, 206, 200, 100, Work, stacked);
+            Program.Check(!DragConstraintService.Collides(r.X, r.Y, 200, 100, stacked, Gap),
+                "吸附结果必须不撞任何盒子");
+        });
+
+        Program.Case("调整大小：被右侧邻盒限制宽度，被下方邻盒限制高度", () =>
+        {
+            var obstacles = new[]
+            {
+                new BoxArea(300, 0, 200, 100),   // 右侧邻盒：maxW = 300 - 12 = 288
+                new BoxArea(0, 260, 200, 100),   // 下方邻盒：maxH = 260 - 12 = 248
+            };
+            var (w, h) = DragConstraintService.ConstrainResize(
+                0, 0, 500, 500, 240, 80, Work, obstacles, Gap);
+            Program.Check(w <= 288 + 0.01, $"宽度应被右邻盒限制（实际 {w:0}）");
+            Program.Check(h <= 248 + 0.01, $"高度应被下邻盒限制（实际 {h:0}）");
+            Program.Check(w >= 240 && h >= 80, "不得小于最小尺寸");
+            Program.Check(!DragConstraintService.Collides(0, 0, w, h, obstacles, Gap), "结果不得撞盒");
+        });
+
+        Program.Case("调整大小：邻盒较远时按期望尺寸生效，超出屏幕则贴边", () =>
+        {
+            var (w, h) = DragConstraintService.ConstrainResize(
+                100, 100, 380, 200, 240, 80, new BoxArea(0, 0, 1280, 800),
+                Array.Empty<BoxArea>(), Gap);
+            Program.Equal(380.0, w, "宽度保持期望值");
+            Program.Equal(200.0, h, "高度保持期望值");
+
+            var (cw, ch) = DragConstraintService.ConstrainResize(
+                100, 100, 5000, 5000, 240, 80, new BoxArea(0, 0, 1280, 800),
+                Array.Empty<BoxArea>(), Gap);
+            Program.Check(100 + cw <= 1280 + 0.01, "不越右边界");
+            Program.Check(100 + ch <= 800 + 0.01, "不越下边界");
+        });
+
+        Program.Case("旧布局重叠修复：就近推开、贴边时不产生二次重叠", () =>
+        {
+            var obstacle = new BoxArea(50, 0, 200, 100);
+            bool ok = DragConstraintService.TrySeparate(
+                20, 20, 200, 100, Work, new[] { obstacle }, Gap, out double x, out double y);
+            Program.Check(ok, "应能找到一个不重叠的位置");
+            Program.Check(!new BoxArea(x, y, 200, 100).Overlaps(obstacle, Gap), "修复后不得重叠");
+            Program.Check(x >= -0.5 && y >= -0.5 && x + 200 <= Work.Right + 0.5 && y + 100 <= Work.Bottom + 0.5,
+                "修复后仍在工作区内");
+        });
+
+        Program.Case("工作区放不下两块盒子：修复返回 false（调用方保持原位，不来回挪）", () =>
+        {
+            var tiny = new BoxArea(0, 0, 300, 100);
+            var obstacle = new BoxArea(10, 0, 200, 100);
+            bool ok = DragConstraintService.TrySeparate(0, 0, 200, 100, tiny, new[] { obstacle }, Gap,
+                out _, out _);
+            Program.Check(!ok, "无解时不应假装成功");
         });
     }
 }

@@ -1,14 +1,22 @@
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using ToniaDeskBox.Models;
 using ToniaDeskBox.Services;
 
 namespace ToniaDeskBox.Windows;
 
+/// <summary>
+/// 全局设置中心（与「盒子设置」同构的 Atrium Settings 架构）：
+/// 三栏布局 + 顶栏未保存胶囊。修改通过草稿即时应用到所有盒子实现实时预览，
+/// 只有点「保存」才写入配置；「还原」或关窗会把一切恢复成打开时的状态。
+/// 存储迁移是唯一例外：它是明确的一次性动作，确认后立即执行。
+/// </summary>
 public partial class GlobalSettingsWindow : Window
 {
     private static readonly string[] Palette =
@@ -18,79 +26,89 @@ public partial class GlobalSettingsWindow : Window
         "#F2F2F2", "#DCE3E8", "#E8DFF5", "#FFFFFF",
     };
 
+    private sealed record GlobalDraft(
+        ThemeMode Mode,
+        double Opacity,
+        double MenuOpacity,
+        string BackColor,
+        bool Rounded,
+        double CornerSize,
+        double Gap,
+        bool Topmost,
+        string ShowHotkey,
+        string HideHotkey)
+    {
+        public static GlobalDraft From(AppConfig config)
+        {
+            var g = config.Settings.Global;
+            return new GlobalDraft(
+                ThemeService.Mode,
+                g?.Opacity ?? 0.85,
+                config.Settings.MenuOpacity,
+                g?.BackColor ?? "#1F2A30",
+                g?.Rounded ?? true,
+                g?.CornerSize ?? 8,
+                BoxPlacementService.NormalizeGap(config.Settings.BoxGap),
+                g?.Topmost ?? false,
+                config.Settings.Hotkey,
+                config.Settings.HideHotkey);
+        }
+
+        public GlobalDraft Copy() => this with { };
+
+        public bool SameAs(GlobalDraft o) =>
+            Mode == o.Mode &&
+            Math.Abs(Opacity - o.Opacity) < 1e-4 &&
+            Math.Abs(MenuOpacity - o.MenuOpacity) < 1e-4 &&
+            string.Equals(BackColor, o.BackColor, StringComparison.OrdinalIgnoreCase) &&
+            Rounded == o.Rounded &&
+            Math.Abs(CornerSize - o.CornerSize) < 0.01 &&
+            Math.Abs(Gap - o.Gap) < 0.01 &&
+            Topmost == o.Topmost &&
+            string.Equals(ShowHotkey, o.ShowHotkey, StringComparison.Ordinal) &&
+            string.Equals(HideHotkey, o.HideHotkey, StringComparison.Ordinal);
+    }
+
     private readonly AppConfig _config;
     private readonly ConfigStore _store;
     private readonly List<(Button Btn, string Hex)> _swatches = new();
+
+    private GlobalDraft _saved;
+    private GlobalDraft _draft;
     private string _selectedColor;
-    // 可能为空：InitializeComponent() 期间滑杆 ValueChanged 会先触发一次预览
-    private AppearanceTheme? _theme;
-    // 打开时的主题模式：主题芯片是"点一下就地生效"，点取消要能回滚
-    private ThemeMode _initialMode;
-    private const string ThemeName = "全局盒子设置";
+    // 当前已应用到桌面的间距：预览要靠 ApplyBoxGap(旧值, 新值) 增量重排
+    private double _appliedGap;
+    private int _page;
+    private bool _loading = true;
+    private bool _closed;
+    private int _flashId;
 
     public GlobalSettingsWindow(AppConfig config, ConfigStore store)
     {
         InitializeComponent();
-        // 内容比 768p 的工作区还高，必须给窗口一个上限、让里面的 ScrollViewer 接管
-        MaxHeight = Math.Max(320, SystemParameters.WorkArea.Height - 80);
-        _theme = AppearanceTheme.Attach(this);
         _config = config;
         _store = store;
-        _initialMode = ThemeService.Mode;
+        SettingsPalette.Apply(this);
 
-        var g = config.Settings.Global;
-        _selectedColor = g?.BackColor ?? "#1F2A30";
-        OpacitySlider.Value = Math.Clamp((g?.Opacity ?? 0.85) * 100, 0, 100);
-        MenuOpacitySlider.Value = Math.Clamp(_config.Settings.MenuOpacity * 100, 0, 100);
-        RoundedCheck.IsChecked = g?.Rounded ?? true;
-        RadiusSlider.Value = g?.CornerSize ?? 8;
-        TopmostCheck.IsChecked = g?.Topmost ?? false;
+        _saved = GlobalDraft.From(config);
+        _draft = _saved.Copy();
+        _selectedColor = _draft.BackColor;
+        _appliedGap = _draft.Gap;
 
         BuildSwatches();
-        SyncValueBoxes();
-        SyncThemeChips();
-        UpdatePreview();
+        LoadControlsFromDraft();
         RefreshStorageInfo();
-        LoadHotkeys();
+
+        Nav.SelectedIndex = 1;   // 第 1 项是分组标题
+        SelectPage(0);
+        Closed += OnSettingsClosed;
     }
 
-    // ---------- 主题模式 ----------
+    // ============================================================
+    // 初始化界面
+    // ============================================================
 
-    private void SyncThemeChips()
-    {
-        var mode = ThemeService.Mode;
-        ThemeSystemChip.IsChecked = mode == ThemeMode.System;
-        ThemeLightChip.IsChecked = mode == ThemeMode.Light;
-        ThemeDarkChip.IsChecked = mode == ThemeMode.Dark;
-        ThemeCustomChip.IsChecked = mode == ThemeMode.Custom;
-
-        bool locked = ThemeService.IsColorLocked;
-        // 底色被主题接管后不再允许挑色板；但保留原选择，切回「自定义」继续用
-        SwatchPanel.IsEnabled = !locked;
-        WallpaperBtn.IsEnabled = !locked;
-
-        ThemeHintText.Text = locked
-            ? "底色由主题统一决定；各盒子原来的配色会保留，切回「自定义」即可恢复。"
-            : "各盒子使用自己的配色，可在这里改默认值，也能单独在盒子设置里改。";
-    }
-
-    private void OnThemeChipClick(object sender, RoutedEventArgs e)
-    {
-        if (sender is not RadioButton rb || rb.Tag is not string tag) return;
-        if (!Enum.TryParse<ThemeMode>(tag, out var mode)) return;
-
-        // 立即生效才能看到盒子的真实效果；点「取消」会回滚到打开时的模式
-        ThemeService.SetMode(mode);
-        SyncThemeChips();
-        UpdatePreview();
-    }
-
-    private void OnCancelTheme(object sender, RoutedEventArgs e)
-    {
-        // 主题是点一下就地生效的，取消时恢复原状，避免「取消却改了东西」
-        if (ThemeService.Mode != _initialMode)
-            ThemeService.SetMode(_initialMode);
-    }
+    private static Brush MakeBrush(string hex) => SettingsPalette.MakeBrush(hex);
 
     private void BuildSwatches()
     {
@@ -98,73 +116,235 @@ public partial class GlobalSettingsWindow : Window
         {
             var btn = new Button
             {
-                Width = 34,
-                Height = 22,
-                Margin = new Thickness(0, 0, 6, 6),
                 Tag = hex,
                 Background = MakeBrush(hex),
-                Style = (Style)FindResource("SwatchButton"),
+                BorderBrush = Brushes.Transparent,
+                BorderThickness = new Thickness(1),
+                Style = (Style)FindResource("SwatchButtonStyle"),
             };
             btn.Click += (_, _) =>
             {
+                if (ThemeService.IsColorLocked) return;
                 _selectedColor = (string)btn.Tag;
-                UpdatePreview();
+                PullDraftFromControls();
+                ApplyDraftChange();
             };
             _swatches.Add((btn, hex));
             SwatchPanel.Children.Add(btn);
         }
     }
 
-    private void UpdateSwatchSelection()
+    /// <summary>把草稿灌进控件（不触发脏状态更新）。</summary>
+    private void LoadControlsFromDraft()
     {
-        foreach (var (btn, hex) in _swatches)
+        _loading = true;
+        try
         {
-            bool on = string.Equals(hex, _selectedColor, StringComparison.OrdinalIgnoreCase);
-            btn.BorderBrush = _theme!.BrushOf(on ? ThemeKeys.Ring : ThemeKeys.Border);
-            btn.BorderThickness = new Thickness(on ? 2 : 1);
+            OpacitySlider.Value = Math.Clamp(_draft.Opacity * 100, 11, 100);
+            MenuOpacitySlider.Value = Math.Clamp(_draft.MenuOpacity * 100, 60, 100);
+            RoundedSwitch.IsChecked = _draft.Rounded;
+            RadiusSlider.Value = Math.Clamp(_draft.CornerSize, 0, 24);
+            GapSlider.Value = Math.Clamp(_draft.Gap, 0, 32);
+            TopmostSwitch.IsChecked = _draft.Topmost;
+            ThemeSystemChip.IsChecked = _draft.Mode == ThemeMode.System;
+            ThemeLightChip.IsChecked = _draft.Mode == ThemeMode.Light;
+            ThemeDarkChip.IsChecked = _draft.Mode == ThemeMode.Dark;
+            ThemeCustomChip.IsChecked = _draft.Mode == ThemeMode.Custom;
+            _selectedColor = _draft.BackColor;
+            _showHotkey = _draft.ShowHotkey;
+            _hideHotkey = _draft.HideHotkey;
         }
-    }
-
-    private void OnTitleBarMouseDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
-    {
-        if (e.ClickCount == 1 && e.ChangedButton == System.Windows.Input.MouseButton.Left)
-            DragMove();
-    }
-
-    private void OnClose(object sender, RoutedEventArgs e) => Close();
-
-    private void OnPickWallpaper(object sender, RoutedEventArgs e)
-    {
-        var hex = WallpaperColorService.GetAverageColorHex();
-        if (hex == null)
+        finally
         {
-            MessageBox.Show(this, "无法读取桌面壁纸，请手动选择颜色。", "Tonia-DeskBox",
-                MessageBoxButton.OK, MessageBoxImage.Information);
-            return;
+            _loading = false;
         }
-        _selectedColor = hex;
-        UpdatePreview();
+        SyncValueBoxes();
+        SyncHotkeyBoxes();
+        RefreshDerivedUi();
+        RefreshHero();
     }
-
-    private void OnPreviewChanged(object sender, RoutedEventArgs e) => UpdatePreview();
-
-    // ---------- 数值输入框 ↔ 滑杆 ----------
-
-    private void OnMenuOpacityChanged(object sender, RoutedEventArgs e) => SyncValueBoxes();
 
     private void SyncValueBoxes()
     {
-        // 滑杆改 Minimum 会在 XAML 加载期就触发一次 ValueChanged，
-        // 那一刻后面的控件还没构造出来（MenuOpacityBox 仍是 null）
         if (!IsInitialized) return;
         OpacityBox.Text = $"{Math.Round(OpacitySlider.Value):0}";
         MenuOpacityBox.Text = $"{Math.Round(MenuOpacitySlider.Value):0}";
         RadiusBox.Text = $"{Math.Round(RadiusSlider.Value):0}";
+        GapBox.Text = $"{Math.Round(GapSlider.Value):0}";
     }
 
-    private void OnValueBoxKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    /// <summary>从控件读出一份新的草稿（不修改 _saved，不更新保存条）。</summary>
+    private void PullDraftFromControls()
     {
-        if (e.Key != System.Windows.Input.Key.Enter) return;
+        _draft = new GlobalDraft(
+            ThemeSystemChip.IsChecked == true ? ThemeMode.System
+                : ThemeLightChip.IsChecked == true ? ThemeMode.Light
+                : ThemeDarkChip.IsChecked == true ? ThemeMode.Dark
+                : ThemeMode.Custom,
+            Math.Clamp(OpacitySlider.Value / 100.0, 0.11, 1.0),
+            Math.Clamp(MenuOpacitySlider.Value / 100.0, 0.6, 1.0),
+            _selectedColor,
+            RoundedSwitch.IsChecked == true,
+            Math.Round(RadiusSlider.Value),
+            Math.Round(GapSlider.Value),
+            TopmostSwitch.IsChecked == true,
+            _showHotkey,
+            _hideHotkey);
+    }
+
+    /// <summary>更新所有派生界面（说明文字、锁定状态、色板选中、检查器）。</summary>
+    private void RefreshDerivedUi()
+    {
+        bool locked = ThemeService.IsColorLocked;
+        SwatchPanel.IsEnabled = !locked;
+        WallpaperBtn.IsEnabled = !locked;
+        ThemeLockHint.Visibility = locked ? Visibility.Visible : Visibility.Collapsed;
+        ThemeHint.Text = locked
+            ? "底色由主题统一决定；各盒子原来的配色会保留，切回「自定义」即可恢复。"
+            : "各盒子使用自己的配色，这里改的是默认值，也能单独在盒子设置里改。";
+
+        foreach (var (btn, hex) in _swatches)
+        {
+            bool on = string.Equals(hex, _selectedColor, StringComparison.OrdinalIgnoreCase);
+            btn.BorderBrush = on ? (Brush)Resources["S.Accent"] : (Brush)Resources["S.Stroke"];
+            btn.BorderThickness = new Thickness(on ? 2.2 : 1);
+        }
+
+        string modeText = _draft.Mode switch
+        {
+            ThemeMode.System => "跟随系统",
+            ThemeMode.Light => "浅色",
+            ThemeMode.Dark => "深色",
+            _ => "自定义",
+        };
+        InspModeText.Text = modeText;
+        string resolved = ThemeService.ResolveColor(_draft.BackColor);
+        InspColorBrush.Background = MakeBrush(resolved);
+        InspColorText.Text = resolved;
+        InspOpacityText.Text = $"{Math.Round(_draft.Opacity * 100):0}% · 菜单 {Math.Round(_draft.MenuOpacity * 100):0}%";
+
+        InspRadiusText.Text = _draft.Rounded ? $"启用 · {_draft.CornerSize:0} px" : "直角";
+        InspGapText.Text = $"{_draft.Gap:0} px";
+        InspTopmostText.Text = _draft.Topmost ? "保持在最前" : "守在桌面层";
+        SyncGeneralPage();
+    }
+
+    // ============================================================
+    // 实时预览（真实盒子 + 舞台预览）
+    // ============================================================
+
+    private void ApplyDraftChange()
+    {
+        ApplyLivePreview();
+        SyncValueBoxes();
+        RefreshDerivedUi();
+        RefreshHero();
+        UpdateSaveBar(!_draft.SameAs(_saved));
+    }
+
+    /// <summary>把草稿即时写到真实桌面：主题、全部盒子外观、间距、菜单透明度（不写配置文件）。</summary>
+    private void ApplyLivePreview()
+    {
+        // 主题切换会广播 Changed，App 会刷新全部盒子并持久化 ThemeMode
+        //（主题是「点一下就地生效」的既有语义，还原时会切回打开时的模式）
+        ThemeService.SetMode(_draft.Mode);
+
+        var g = new GlobalBoxSettings
+        {
+            Opacity = _draft.Opacity,
+            BackColor = _draft.BackColor,
+            Rounded = _draft.Rounded,
+            CornerSize = _draft.CornerSize,
+            Topmost = _draft.Topmost,
+        };
+        if (Application.Current is App app)
+        {
+            try { app.ApplyGlobalToAllBoxes(g, save: false); } catch { /* 窗口正在关闭时忽略 */ }
+            try
+            {
+                double newGap = BoxPlacementService.NormalizeGap(_draft.Gap);
+                app.ApplyBoxGap(_appliedGap, newGap);
+                _appliedGap = newGap;
+            }
+            catch { }
+        }
+        _config.Settings.MenuOpacity = _draft.MenuOpacity;
+    }
+
+    private void RefreshHero()
+    {
+        var color = SettingsPalette.ParseColor(ThemeService.ResolveColor(_draft.BackColor));
+        double opacity = Math.Max(_draft.Opacity, 0.11);
+        bool lightCard = AppearanceTheme.RelativeLuminance(color) >= 0.62;
+
+        HeroTint.Background = new SolidColorBrush(color);
+        HeroTint.Opacity = Math.Clamp(opacity, 0.11, 1.0);
+
+        var ink = lightCard ? Color.FromRgb(0x18, 0x20, 0x2C) : Colors.White;
+        Brush InkBrush(byte a) { var b = new SolidColorBrush(Color.FromArgb(a, ink.R, ink.G, ink.B)); b.Freeze(); return b; }
+        Brush FillBrush(byte a)
+        {
+            var b = new SolidColorBrush(lightCard
+                ? Color.FromArgb(a, 0, 0, 0)
+                : Color.FromArgb(a, 0xFF, 0xFF, 0xFF));
+            b.Freeze();
+            return b;
+        }
+        Resources["S.HeroInk"] = InkBrush(0xFF);
+        Resources["S.HeroInk2"] = InkBrush(0xC0);
+        Resources["S.HeroFill"] = FillBrush(0x24);
+        Resources["S.HeroBadge"] = FillBrush(0x1F);
+
+        double radius = _draft.Rounded ? _draft.CornerSize : 0;
+        var cr = new CornerRadius(radius);
+        HeroTint.CornerRadius = cr;
+        HeroSheen.CornerRadius = cr;
+        HeroRim.CornerRadius = cr;
+        var miniCr = new CornerRadius(Math.Min(radius, 10));
+        HeroGapCard1.CornerRadius = miniCr;
+        HeroGapCard2.CornerRadius = miniCr;
+        HeroGapSlot.Width = Math.Clamp(_draft.Gap, 0, 32);
+
+        HeroGapRow.Visibility = _page == 1 ? Visibility.Visible : Visibility.Collapsed;
+        HeroSizeTag.Text = $"{Math.Round(_draft.Opacity * 100):0}% · {(_draft.Rounded ? $"圆角 {radius:0}" : "直角")}";
+    }
+
+    // ============================================================
+    // 事件：控件 → 草稿
+    // ============================================================
+
+    private void OnDraftEdited(object sender, RoutedEventArgs e)
+    {
+        if (_loading || _closed) return;
+        PullDraftFromControls();
+        ApplyDraftChange();
+    }
+
+    private void OnThemeChipClick(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        var mode = ReferenceEquals(sender, ThemeSystemChip) ? ThemeMode.System
+            : ReferenceEquals(sender, ThemeLightChip) ? ThemeMode.Light
+            : ReferenceEquals(sender, ThemeDarkChip) ? ThemeMode.Dark
+            : ThemeMode.Custom;
+
+        _loading = true;
+        try
+        {
+            ThemeSystemChip.IsChecked = mode == ThemeMode.System;
+            ThemeLightChip.IsChecked = mode == ThemeMode.Light;
+            ThemeDarkChip.IsChecked = mode == ThemeMode.Dark;
+            ThemeCustomChip.IsChecked = mode == ThemeMode.Custom;
+        }
+        finally { _loading = false; }
+
+        PullDraftFromControls();
+        ApplyDraftChange();
+    }
+
+    private void OnValueBoxKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter) return;
         CommitValueBox((TextBox)sender);
         e.Handled = true;
     }
@@ -176,74 +356,130 @@ public partial class GlobalSettingsWindow : Window
     {
         var slider = box == OpacityBox ? OpacitySlider
             : box == MenuOpacityBox ? MenuOpacitySlider
-            : RadiusSlider;
+            : box == GapBox ? GapSlider
+            : box == RadiusBox ? RadiusSlider
+            : null;
+        if (slider == null) return;
         if (!double.TryParse(box.Text.Trim(), out var v))
         {
             SyncValueBoxes();
             return;
         }
-        slider.Value = Math.Clamp(Math.Round(v), slider.Minimum, slider.Maximum);
-    }
-
-    private void UpdatePreview()
-    {
-        if (_theme is null) return;   // InitializeComponent 期间的早期回调
-
-        // 主题接管时用主题色；「自定义」时就是用户选的颜色
-        var hex = ThemeService.ResolveColor(_selectedColor);
-
-        // 与「盒子设置」共用同一套主题；切换底色时对话框自己就是实时预览
-        _theme.Update(hex, OpacitySlider.Value / 100.0, ThemeName, minAlpha: 0.9);
-
-        double radius = RoundedCheck.IsChecked == true ? RadiusSlider.Value : 0;
-        PreviewBorder.Background = MakeBrush(hex);
-        // 预览块必须和真实底色同一个下限：原来写 0.15、主题里钳的是 28/255≈0.11，
-        // 拿这个小色块去和别的盒子对色会对不上
-        PreviewBorder.Opacity = Math.Max(OpacitySlider.Value / 100.0, 28 / 255.0);
-        PreviewBorder.CornerRadius = new CornerRadius(radius);
-
-        double r = RoundedCheck.IsChecked == true ? Math.Clamp(RadiusSlider.Value + 2, 10, 18) : 2;
-        ChromeBorder.CornerRadius = new CornerRadius(r);
-        ShadowCaster.CornerRadius = new CornerRadius(r);
-        TitleBar.CornerRadius = new CornerRadius(r - 1, r - 1, 0, 0);
-
-        UpdateSwatchSelection();
-        SyncValueBoxes();
-    }
-
-    private static Brush MakeBrush(string hex)
-    {
-        try
+        v = Math.Clamp(Math.Round(v), slider.Minimum, slider.Maximum);
+        if (Math.Abs(slider.Value - v) < 0.01)
         {
-            var c = (Color)ColorConverter.ConvertFromString(hex);
-            var b = new SolidColorBrush(c);
-            b.Freeze();
-            return b;
+            SyncValueBoxes();
+            return;
         }
-        catch
+        slider.Value = v;   // ValueChanged → OnDraftEdited
+    }
+
+    private void OnPickWallpaper(object sender, RoutedEventArgs e)
+    {
+        if (ThemeService.IsColorLocked) return;
+        var hex = WallpaperColorService.GetAverageColorHex();
+        if (hex == null)
         {
-            var b = new SolidColorBrush(Color.FromRgb(0x1F, 0x2A, 0x30));
-            b.Freeze();
-            return b;
+            MessageBox.Show(this, "无法读取桌面壁纸，请手动选择颜色。", "ToniaDeskBox",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        _selectedColor = hex;
+        PullDraftFromControls();
+        ApplyDraftChange();
+    }
+
+    // ============================================================
+    // 分组恢复默认
+    // ============================================================
+
+    private void OnResetAppearanceDefault(object sender, RoutedEventArgs e)
+    {
+        if (ThemeService.IsColorLocked) return;
+        _selectedColor = AppearanceTheme.DefaultBackColor;
+        _draft = _draft with
+        {
+            Opacity = AppearanceTheme.DefaultOpacity,
+            BackColor = AppearanceTheme.DefaultBackColor,
+            Mode = ThemeMode.Custom,
+        };
+        LoadControlsFromDraft();
+        ApplyDraftChange();
+    }
+
+    private void OnResetLayoutDefault(object sender, RoutedEventArgs e)
+    {
+        _draft = _draft with { Rounded = true, CornerSize = 8, Gap = 12, Topmost = false };
+        LoadControlsFromDraft();
+        ApplyDraftChange();
+    }
+
+    // ============================================================
+    // 顶栏：未保存胶囊 / 保存 / 还原 / 关窗
+    // ============================================================
+
+    private void UpdateSaveBar(bool dirty)
+    {
+        _flashId++;
+        DirtyText.Text = "未保存";
+        DirtyDot.Fill = (Brush)Resources["S.Orange"];
+        RevertButton.Visibility = SaveButton.Visibility = Visibility.Visible;
+        RevertButton.IsEnabled = dirty;
+        SaveButton.IsEnabled = dirty;
+        ShowSaveBar(dirty);
+    }
+
+    private void ShowSaveBar(bool on)
+    {
+        var anim = new DoubleAnimation(on ? 1 : 0, TimeSpan.FromMilliseconds(160))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+        };
+        SaveBar.BeginAnimation(OpacityProperty, anim);
+        SaveBar.IsHitTestVisible = on;
+    }
+
+    private async void FlashSaved()
+    {
+        int id = ++_flashId;
+        DirtyText.Text = "已保存";
+        DirtyDot.Fill = (Brush)Resources["S.Green"];
+        RevertButton.Visibility = SaveButton.Visibility = Visibility.Collapsed;
+        SaveBar.IsHitTestVisible = false;
+        ShowSaveBar(true);
+        try { await Task.Delay(1600); } catch { }
+        if (!_closed && id == _flashId)
+        {
+            if (!_draft.SameAs(_saved)) UpdateSaveBar(true);
+            else ShowSaveBar(false);
         }
     }
 
-    private void OnOk(object sender, RoutedEventArgs e)
+    private void OnSave(object sender, RoutedEventArgs e) => SaveDraft();
+
+    private void SaveDraft()
     {
+        if (_closed) return;
+        PullDraftFromControls();
+
         var g = _config.Settings.Global ??= new GlobalBoxSettings();
-        g.Opacity = OpacitySlider.Value / 100.0;
-        _config.Settings.MenuOpacity = MenuOpacitySlider.Value / 100.0;
-        g.BackColor = _selectedColor;
-        g.Rounded = RoundedCheck.IsChecked == true;
-        g.CornerSize = RadiusSlider.Value;
-        g.Topmost = TopmostCheck.IsChecked == true;
-        _config.Settings.Hotkey = _showHotkey;
-        _config.Settings.HideHotkey = _hideHotkey;
+        g.Opacity = _draft.Opacity;
+        g.BackColor = _draft.BackColor;
+        g.Rounded = _draft.Rounded;
+        g.CornerSize = _draft.CornerSize;
+        g.Topmost = _draft.Topmost;
+        _config.Settings.MenuOpacity = _draft.MenuOpacity;
+        double oldGap = _appliedGap;
+        _config.Settings.BoxGap = BoxPlacementService.NormalizeGap(_draft.Gap);
+        _config.Settings.Hotkey = _draft.ShowHotkey;
+        _config.Settings.HideHotkey = _draft.HideHotkey;
         _store.Save(_config);
 
         if (Application.Current is App app)
         {
             app.ApplyGlobalToAllBoxes(g);
+            app.ApplyBoxGap(oldGap, _config.Settings.BoxGap);
+            _appliedGap = _config.Settings.BoxGap;
 
             // 热键注册失败最常见的原因是键位被占用：就地提示并留在窗口里，
             // 让用户直接换一个，而不是关掉窗口后才发现热键不生效
@@ -257,21 +493,162 @@ public partial class GlobalSettingsWindow : Window
             }
         }
 
-        Close();
+        _saved = _draft.Copy();
+        FlashSaved();
     }
 
-    // ---------- 全局热键 ----------
+    private void OnRevert(object sender, RoutedEventArgs e)
+    {
+        if (_closed || _draft.SameAs(_saved)) return;
+        _draft = _saved.Copy();
+        LoadControlsFromDraft();
+        ApplyLivePreview();
+        UpdateSaveBar(false);
+    }
+
+    private void OnSettingsClosed(object? sender, EventArgs e)
+    {
+        if (_closed) return;
+        _closed = true;
+        if (!_draft.SameAs(_saved))
+        {
+            // 未保存的实时预览不能留在真实盒子上：关闭时静默还原到打开时的状态
+            _draft = _saved.Copy();
+            try { ApplyLivePreview(); } catch { }
+        }
+    }
+
+    // ============================================================
+    // 顶栏拖动 / 窗口按钮 / 快捷键
+    // ============================================================
+
+    private void OnTitleBarMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton != MouseButton.Left) return;
+        if (e.ClickCount == 2)
+        {
+            ToggleMaximize();
+            return;
+        }
+        try { DragMove(); } catch (InvalidOperationException) { }
+    }
+
+    private void OnMinimize(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
+
+    private void OnMaximize(object sender, RoutedEventArgs e) => ToggleMaximize();
+
+    private void ToggleMaximize() =>
+        WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+
+    private void OnCloseWindow(object sender, RoutedEventArgs e) => Close();
+
+    private void OnWindowKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.F && Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            SearchBox.Focus();
+            SearchBox.SelectAll();
+            e.Handled = true;
+        }
+        else if (e.Key == Key.S && Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            if (!_draft.SameAs(_saved)) SaveDraft();
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Escape && SearchBox.IsKeyboardFocused)
+        {
+            SearchBox.Clear();
+            e.Handled = true;
+        }
+    }
+
+    // ============================================================
+    // 导航与搜索
+    // ============================================================
+
+    private static readonly string[] PageKeywords =
+    {
+        "外观 主题 跟随系统 浅色 深色 自定义 透明度 不透明度 菜单 背景色 色板 壁纸 material appearance theme opacity color",
+        "布局 圆角 半径 间距 缝隙 置顶 最前 整理盒子 自动排列 layout radius gap topmost sort",
+        "热键 快捷键 呼出 收起 组合键 hotkey shortcut",
+        "存储 位置 迁移 磁盘 文件 目录 备份 导出 导入 zip storage migrate disk folder backup",
+        "通用 新建盒子 映射文件夹 开机自启 启动 整理桌面 恢复桌面 检查更新 版本 关于 update version autostart general",
+    };
+
+    private void OnNavSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (Nav.SelectedItem is not ListBoxItem { Tag: string tag }) return;
+        if (!int.TryParse(tag, out int page)) return;
+        SelectPage(page);
+    }
+
+    private void SelectPage(int page)
+    {
+        _page = page;
+        foreach (ListBoxItem item in Nav.Items)
+        {
+            if (item.Tag is string t && int.TryParse(t, out int p) && p == page)
+            {
+                if (!ReferenceEquals(Nav.SelectedItem, item))
+                {
+                    Nav.SelectedItem = item;
+                }
+                break;
+            }
+        }
+
+        PageTitle.Text = page switch { 0 => "外观", 1 => "布局", 2 => "热键", 3 => "存储", _ => "通用" };
+        PageSubtitle.Text = page switch
+        {
+            0 => "统一所有盒子的主题、透明度与底色。改动会立即反映到桌面上所有盒子。",
+            1 => "圆角、间距与置顶，这是所有盒子共用的默认值。",
+            2 => "全局呼出与收起组合键。保存后立即生效。",
+            3 => "盒子文件的存放位置与备份。迁移会自动搬移现有文件。",
+            _ => "盒子创建、开机自启、桌面整理与版本更新。",
+        };
+
+        HeroBlock.Visibility = page is 0 or 1 ? Visibility.Visible : Visibility.Collapsed;
+        AppearanceMain.Visibility = page == 0 ? Visibility.Visible : Visibility.Collapsed;
+        LayoutMain.Visibility = page == 1 ? Visibility.Visible : Visibility.Collapsed;
+        HotkeyMain.Visibility = page == 2 ? Visibility.Visible : Visibility.Collapsed;
+        StorageMain.Visibility = page == 3 ? Visibility.Visible : Visibility.Collapsed;
+        GeneralMain.Visibility = page == 4 ? Visibility.Visible : Visibility.Collapsed;
+        InspectorAppearance.Visibility = page == 0 ? Visibility.Visible : Visibility.Collapsed;
+        InspectorLayout.Visibility = page == 1 ? Visibility.Visible : Visibility.Collapsed;
+        InspectorHotkey.Visibility = page == 2 ? Visibility.Visible : Visibility.Collapsed;
+        InspectorStorage.Visibility = page == 3 ? Visibility.Visible : Visibility.Collapsed;
+        InspectorGeneral.Visibility = page == 4 ? Visibility.Visible : Visibility.Collapsed;
+        RefreshDerivedUi();
+        RefreshHero();
+    }
+
+    private void OnSearchChanged(object sender, TextChangedEventArgs e)
+    {
+        string q = SearchBox.Text.Trim();
+        SearchPlaceholder.Visibility = q.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (q.Length == 0)
+        {
+            foreach (ListBoxItem item in Nav.Items) item.Visibility = Visibility.Visible;
+            return;
+        }
+
+        foreach (ListBoxItem item in Nav.Items)
+        {
+            if (item.Tag is not string tag) { item.Visibility = Visibility.Collapsed; continue; }
+            if (tag == "header") { item.Visibility = Visibility.Collapsed; continue; }
+            if (!int.TryParse(tag, out int page)) { item.Visibility = Visibility.Collapsed; continue; }
+            bool hit = PageKeywords[page].Contains(q, StringComparison.OrdinalIgnoreCase);
+            item.Visibility = hit ? Visibility.Visible : Visibility.Collapsed;
+        }
+    }
+
+    // ============================================================
+    // 全局热键
+    // ============================================================
 
     // "" = 用默认值；"-" = 明确关闭；其余是录制下来的组合键
     private string _showHotkey = "";
     private string _hideHotkey = "";
-
-    private void LoadHotkeys()
-    {
-        _showHotkey = _config.Settings.Hotkey;
-        _hideHotkey = _config.Settings.HideHotkey;
-        SyncHotkeyBoxes();
-    }
 
     private void SyncHotkeyBoxes()
     {
@@ -300,6 +677,7 @@ public partial class GlobalSettingsWindow : Window
         {
             _showHotkey = HotkeyService.Disabled;
             SyncHotkeyBoxes();
+            OnDraftEdited(sender, e);
             return;
         }
         CaptureHotkey(e, h => _showHotkey = h);
@@ -312,6 +690,7 @@ public partial class GlobalSettingsWindow : Window
         {
             _hideHotkey = "";
             SyncHotkeyBoxes();
+            OnDraftEdited(sender, e);
             return;
         }
         CaptureHotkey(e, h => _hideHotkey = h);
@@ -329,22 +708,89 @@ public partial class GlobalSettingsWindow : Window
         }
         apply(combo);
         SyncHotkeyBoxes();
+        MarkDirtyFromControl();
     }
 
     private void OnClearShowHotkey(object sender, RoutedEventArgs e)
     {
         _showHotkey = HotkeyService.Disabled;
         SyncHotkeyBoxes();
-        HotkeyHintText.Text = "已清除：确定后不再注册呼出热键。想恢复默认就重新录制一个组合键。";
+        HotkeyHintText.Text = "已清除：保存后不再注册呼出热键。想恢复默认就重新录制一个组合键。";
+        MarkDirtyFromControl();
     }
 
     private void OnClearHideHotkey(object sender, RoutedEventArgs e)
     {
         _hideHotkey = "";
         SyncHotkeyBoxes();
+        MarkDirtyFromControl();
     }
 
-    // ---------- 存储位置 ----------
+    private void MarkDirtyFromControl()
+    {
+        if (_loading || _closed) return;
+        PullDraftFromControls();
+        ApplyDraftChange();
+    }
+
+    // ============================================================
+    // 通用页：盒子创建 / 开机自启 / 桌面整理 / 关于
+    // 这些是从托盘菜单移入的「一次性动作 + 系统级状态」，不走草稿、点了立即生效，
+    // 实现直接复用 App 里的同一批方法（与托盘菜单/热键是同一个入口，不存在两份逻辑）。
+    // ============================================================
+
+    private App? AppSvc => Application.Current as App;
+
+    private void SyncGeneralPage()
+    {
+        if (!IsInitialized) return;
+        bool auto = AutoStartService.IsEnabled();
+        // 状态以注册表为唯一权威来源：安全软件拦截写入时，界面不能替系统说谎
+        AutoStartSwitch.IsChecked = auto;
+        InspAutoStartText.Text = auto ? "已开启" : "关闭";
+        InspVersionText.Text = $"v{UpdateService.CurrentVersion}";
+        VersionText.Text = $"Tonia DeskBox v{UpdateService.CurrentVersion}";
+    }
+
+    private void OnNewBox(object sender, RoutedEventArgs e) => AppSvc?.CreateBox();
+
+    private void OnMapFolder(object sender, RoutedEventArgs e) => AppSvc?.MapFolder();
+
+    private void OnTidyDesktop(object sender, RoutedEventArgs e) => AppSvc?.TidyDesktop();
+
+    private void OnRestoreDesktop(object sender, RoutedEventArgs e) => AppSvc?.RestoreDesktop();
+
+    private void OnAutoSortBoxes(object sender, RoutedEventArgs e) => AppSvc?.AutoSortBoxes();
+
+    private void OnCheckUpdate(object sender, RoutedEventArgs e) => AppSvc?.OpenUpdate();
+
+    private void OnAutoStartToggle(object sender, RoutedEventArgs e)
+    {
+        AppSvc?.OnAutoStartToggled(AutoStartSwitch.IsChecked == true);
+        SyncGeneralPage();
+    }
+
+    private void OnOpenDataDir(object sender, RoutedEventArgs e)
+    {
+        var dir = _store.DataRoot;
+        try
+        {
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            System.Diagnostics.Process.Start("explorer.exe", dir);
+        }
+        catch
+        {
+            // 外置盘被拔掉等情况：不弹窗打断，用户可在本页看到实际路径
+        }
+    }
+
+    private void OnExportBackup(object sender, RoutedEventArgs e) => AppSvc?.ExportBackup();
+
+    private void OnImportBackup(object sender, RoutedEventArgs e) => AppSvc?.ImportBackup();
+
+    // ============================================================
+    // 存储位置（一次性动作，不走草稿）
+    // ============================================================
 
     private CancellationTokenSource? _migrationCts;
 
@@ -384,8 +830,8 @@ public partial class GlobalSettingsWindow : Window
         await MigrateToAsync(_store.DefaultDataRoot);
 
     /// <summary>
-    /// 迁移期间锁住整块内容。遮罩只挡鼠标，Enter 仍会走 IsDefault 存盘关窗、
-    /// Esc 会走 IsCancel 关窗，而迁移还在后台跑 —— 只有 IsEnabled=false 能同时挡住这两条路。
+    /// 迁移期间锁住整块内容。遮罩只挡鼠标，Enter / Esc 还会走快捷键，
+    /// 所以内容整体 IsEnabled=false 才能同时挡住鼠标、Tab 与这两个键。
     /// </summary>
     private void SetBusy(bool busy) => ContentRoot.IsEnabled = !busy;
 
@@ -423,16 +869,11 @@ public partial class GlobalSettingsWindow : Window
                 MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK)
             return;
 
-        // Owner 是盒子窗口，稍后重建盒子会把它关掉并连带关闭本窗口，所以先断开
-        Owner = null;
-
         app.StorageBusy = true;
         var hidden = app.BoxWindows.Where(w => w.IsVisible).ToList();
         foreach (var w in hidden) w.Hide();
 
         BusyOverlay.Visibility = Visibility.Visible;
-        // 遮罩只挡鼠标：Enter 会走 IsDefault 存盘关窗、Esc 会走 IsCancel 关窗，
-        // 而迁移还在后台跑。整块内容 IsEnabled=false 才能同时挡住鼠标、Tab 与这两个键。
         SetBusy(true);
         BusyTitle.Text = "正在迁移盒子文件…";
         BusyBar.IsIndeterminate = true;

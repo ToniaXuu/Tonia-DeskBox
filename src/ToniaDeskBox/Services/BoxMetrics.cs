@@ -1,3 +1,5 @@
+using System.Windows;
+
 namespace ToniaDeskBox.Services;
 
 /// <summary>
@@ -20,8 +22,8 @@ public static class BoxMetrics
     public const double CellPitch = CellWidth + CellGap;
 
     /// <summary>
-    /// 盒子左右占位之和：RootBorder 的 1px 描边 + 12px 内边距，两侧各 13。
-    /// 少算这 1px 描边，四列就会差 2px 而变成三列。
+    /// 盒子左右占位之和：RootBorder 的 0.5px 描边 + 12.5px 内边距，两侧各 13。
+    /// 少算这 0.5px 描边，四列就会差 1px 而变成三列。
     /// </summary>
     public const double PaddingH = 26;
 
@@ -31,12 +33,38 @@ public static class BoxMetrics
     /// <summary>三列盒子对应的最小宽度。低于这个值就放不下内嵌网格了。</summary>
     public const double ContentMinWidth = MinColumns * CellPitch + PaddingH;
 
+    /// <summary>
+    /// 盒子窗口外圈的投影留白（DIP，四边各一份）。窗口本身比可见卡片大 2×ShadowPad：
+    /// 多出的透明区域专门给投影渲染用；布局 / 吸附 / 面板定位全部以「可见卡片矩形」为准，
+    /// 换算统一走 <see cref="CardRect"/>，避免把透明留白算进盒子尺寸。
+    /// </summary>
+    public const double ShadowPad = 18;
+
+    /// <summary>盒子窗口的「可见卡片矩形」（DIP）：窗口矩形去掉四边投影留白。</summary>
+    public static Rect CardRect(Window window)
+    {
+        double w = Math.Max(0, window.ActualWidth - ShadowPad * 2);
+        double h = Math.Max(0, window.ActualHeight - ShadowPad * 2);
+        return new Rect(window.Left + ShadowPad, window.Top + ShadowPad, w, h);
+    }
+
     /// <summary>把宽度吸附到整列，返回吸附后的宽度与列数。</summary>
     public static double Snap(double rawWidth, out int columns)
     {
         int cols = (int)Math.Round((rawWidth - PaddingH) / CellPitch);
         columns = Math.Clamp(cols, MinColumns, MaxColumns);
         return columns * CellPitch + PaddingH;
+    }
+
+    /// <summary>
+    /// 把宽度向下吸附到不超过上限的整列（调整大小撞到邻盒/屏幕边界时用）。
+    /// 普通 <see cref="Snap"/> 四舍五入可能进位超上限，边界约束场景必须向下取整。
+    /// </summary>
+    public static double SnapFloor(double rawWidth)
+    {
+        int cols = (int)Math.Floor((rawWidth - PaddingH) / CellPitch);
+        cols = Math.Clamp(cols, MinColumns, MaxColumns);
+        return cols * CellPitch + PaddingH;
     }
 
     /// <summary>按宽度算能放几列（不吸附，仅用于查询）。</summary>

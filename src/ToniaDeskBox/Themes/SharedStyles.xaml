@@ -11,7 +11,7 @@
     <!-- ============ 投影：三档浮层高度，全应用只认这三个 ============
          DropShadowEffect 的代价是「该子树先栅格化成中间位图再模糊」，与实例是否共享无关，
          所以共享的唯一目的是消灭第二套参数，不是提速。被 Seal 冻结正合适。 -->
-    <DropShadowEffect x:Key="MenuShadow" BlurRadius="16" ShadowDepth="4" Direction="270" Opacity="0.4"/>
+    <DropShadowEffect x:Key="MenuShadow" BlurRadius="14" ShadowDepth="2" Direction="270" Opacity="0.36"/>
     <DropShadowEffect x:Key="DialogShadow" BlurRadius="18" ShadowDepth="4" Direction="270" Opacity="0.5"/>
 
     <!-- ============ 几何：图标只在这里定义一次 ============
@@ -382,26 +382,30 @@
         </Setter>
     </Style>
 
-    <!-- 全局右键菜单：跟随所属盒子 / 托盘的主题，与整个应用统一 -->
+    <!-- 全局右键菜单：跟随所属盒子的材质 —— 渐变底色 + 高光膜 + 渐变描边 + 盒子圆角，
+         和盒子卡片是同一套 Surface / Sheen / Border，不再是另贴一块白板 -->
     <Style TargetType="ContextMenu">
         <Setter Property="Foreground" Value="{DynamicResource Theme.Text}"/>
         <Setter Property="FontSize" Value="13"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="ContextMenu">
-                    <!-- 一级菜单也要投影：否则落在半透明卡片上和卡片糊在一起，
-                         而一展开子菜单、二级浮起来一级是平的，像两次实现拼的。
-                         外层 Grid 的 10px 留白是给投影的渲染空间，否则会被 Popup 裁掉。 -->
-                    <Grid Margin="0,0,10,10">
-                        <Border Background="{DynamicResource Theme.SurfaceSolid}"
-                                BorderBrush="{DynamicResource Theme.Border}"
-                                BorderThickness="1"
-                                CornerRadius="10"
-                                Padding="4"
-                                Effect="{StaticResource MenuShadow}">
-                            <StackPanel IsItemsHost="True"/>
-                        </Border>
-                    </Grid>
+                    <!-- 右侧/下侧留白给投影；卡片圆角与菜单项圆角均来自盒子配置（Theme.MenuCorner / MenuItemCorner） -->
+                    <Border Margin="0,0,14,14"
+                            CornerRadius="{DynamicResource Theme.MenuCorner}"
+                            Background="{DynamicResource Theme.Surface}"
+                            BorderBrush="{DynamicResource Theme.Border}"
+                            BorderThickness="1"
+                            Effect="{StaticResource MenuShadow}">
+                        <Grid>
+                            <Border CornerRadius="{DynamicResource Theme.MenuCorner}"
+                                    Background="{DynamicResource Theme.Sheen}"
+                                    IsHitTestVisible="False"/>
+                            <StackPanel IsItemsHost="True"
+                                        Margin="5"
+                                        KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                        </Grid>
+                    </Border>
                 </ControlTemplate>
             </Setter.Value>
         </Setter>
@@ -416,12 +420,13 @@
                     <Grid>
                         <Border x:Name="Bd"
                                 Background="Transparent"
-                                CornerRadius="6"
-                                Padding="10,6"
-                                Margin="0,1">
+                                CornerRadius="{DynamicResource Theme.MenuItemCorner}"
+                                Padding="9,0,10,0"
+                                Margin="0,1"
+                                Height="34">
                             <Grid>
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="20"/>
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
@@ -432,9 +437,17 @@
                                       StrokeThickness="1.8"
                                       StrokeStartLineCap="Round"
                                       StrokeEndLineCap="Round"
-                                      Margin="0,0,7,0"
+                                      Width="12" Height="10" Stretch="Uniform"
+                                      HorizontalAlignment="Left"
                                       VerticalAlignment="Center"
                                       Visibility="Hidden"/>
+                                <!-- 图标列：MenuItem.Icon 由各菜单构造处挂上（与 16×16 线性图标同一套几何） -->
+                                <ContentPresenter x:Name="IconHost"
+                                                  Grid.Column="0"
+                                                  ContentSource="Icon"
+                                                  Width="16" Height="16"
+                                                  HorizontalAlignment="Left"
+                                                  VerticalAlignment="Center"/>
                                 <ContentPresenter Grid.Column="1"
                                                   ContentSource="Header"
                                                   VerticalAlignment="Center"/>
@@ -446,7 +459,7 @@
                                       StrokeThickness="1.4"
                                       StrokeStartLineCap="Round"
                                       StrokeEndLineCap="Round"
-                                      Margin="14,0,0,0"
+                                      Margin="12,0,0,0"
                                       VerticalAlignment="Center"
                                       Visibility="Collapsed"/>
                             </Grid>
@@ -457,23 +470,26 @@
                              没有它，带子项的菜单点下去毫无反应（之前「展示方式」就是这样）。 -->
                         <Popup x:Name="PART_Popup"
                                Placement="Right"
-                               HorizontalOffset="-4"
-                               VerticalOffset="-6"
+                               HorizontalOffset="-2"
+                               VerticalOffset="-7"
                                IsOpen="{TemplateBinding IsSubmenuOpen}"
                                AllowsTransparency="True"
                                Focusable="False"
                                PopupAnimation="Fade">
-                            <Border Background="{DynamicResource Theme.SurfaceSolid}"
+                            <Border Margin="0,0,14,14"
+                                    CornerRadius="{DynamicResource Theme.MenuCorner}"
+                                    Background="{DynamicResource Theme.Surface}"
                                     BorderBrush="{DynamicResource Theme.Border}"
                                     BorderThickness="1"
-                                    CornerRadius="10"
-                                    Padding="4"
-                                    Margin="0,0,10,10">
-                                <Border.Effect>
-                                    <DropShadowEffect BlurRadius="16" ShadowDepth="4" Direction="270" Opacity="0.4"/>
-                                </Border.Effect>
-                                <StackPanel IsItemsHost="True"
-                                            KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                                    Effect="{StaticResource MenuShadow}">
+                                <Grid>
+                                    <Border CornerRadius="{DynamicResource Theme.MenuCorner}"
+                                            Background="{DynamicResource Theme.Sheen}"
+                                            IsHitTestVisible="False"/>
+                                    <StackPanel IsItemsHost="True"
+                                                Margin="5"
+                                                KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                                </Grid>
                             </Border>
                         </Popup>
                     </Grid>
@@ -483,9 +499,11 @@
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
                             <Setter Property="Foreground" Value="{DynamicResource Theme.TextDisabled}"/>
+                            <Setter TargetName="IconHost" Property="Opacity" Value="0.45"/>
                         </Trigger>
                         <Trigger Property="IsChecked" Value="True">
                             <Setter TargetName="Check" Property="Visibility" Value="Visible"/>
+                            <Setter TargetName="IconHost" Property="Visibility" Value="Collapsed"/>
                         </Trigger>
                         <Trigger Property="Role" Value="SubmenuHeader">
                             <Setter TargetName="Arrow" Property="Visibility" Value="Visible"/>
@@ -505,7 +523,7 @@
                 <ControlTemplate TargetType="Separator">
                     <Border Height="1"
                             Background="{DynamicResource Theme.Divider}"
-                            Margin="6,4"/>
+                            Margin="7,4"/>
                 </ControlTemplate>
             </Setter.Value>
         </Setter>

@@ -47,21 +47,44 @@
         </Style>
     </Window.Resources>
 
+    <!-- 外圈 18px 透明留白给投影渲染（与 PanelWindow 的 OuterGrid 同一档）：
+         分层窗口里像素落在窗口矩形之外就画不出来，所以窗口必须比可见卡片大一圈。
+         代码里所有布局 / 吸附 / 面板定位都通过 BoxMetrics.CardRect 去掉这圈留白。 -->
+    <Grid x:Name="OuterGrid" Margin="18">
+        <!-- 投影层：ShadowHost 的 Clip 由代码设为「卡片可见区域之外」的环形几何，
+             这样 ShadowCaster 的实心背景被裁掉、只留下它投到卡片外的模糊阴影；
+             卡片本身仍由 RootBorder 的半透明表面与高光膜绘制，不会因为背板变实。 -->
+        <Grid x:Name="ShadowHost" IsHitTestVisible="False">
+            <Border x:Name="ShadowCaster" CornerRadius="10" Background="#000000">
+                <Border.Effect>
+                    <!-- 参考图阴影上下左右都明显、只略偏下：深度取 2 而不是面板的 4，
+                         否则顶部光晕会被下移吃掉一大半 -->
+                    <DropShadowEffect BlurRadius="12" ShadowDepth="2" Direction="270"
+                                      Opacity="0.38" Color="#000000"/>
+                </Border.Effect>
+            </Border>
+        </Grid>
+
     <!-- 内边距与 PanelWindow 的 Root 对齐（12,10）：两块卡片并排时才不会
          因为 2px 的差异被看成两种东西。圆角运行期由 Box.CornerSize 覆盖，
          面板那边取 CornerSize + 2 做光学补偿，这里只是设计期默认值。 -->
+    <!-- 底色层与高光膜独立铺在卡片尺寸上（OuterGrid 去掉 18px 投影留白后正好是卡片矩形），
+         不依赖负 margin 往 RootBorder 的内边距里撑，改内边距/描边宽度时不会错位。 -->
+    <Border x:Name="CardTint" CornerRadius="10" Background="{DynamicResource Theme.Surface}" IsHitTestVisible="False"/>
+    <Border x:Name="SurfaceSheen" CornerRadius="10" Background="{DynamicResource Theme.Sheen}" IsHitTestVisible="False"/>
     <Border x:Name="RootBorder"
-            Background="{DynamicResource Theme.Surface}"
+            Background="Transparent"
             BorderBrush="{DynamicResource Theme.Border}"
             CornerRadius="10"
-            Padding="12,10"
-            BorderThickness="1"
+            Padding="12.5,10.5"
+            BorderThickness="0.5"
             AllowDrop="True"
             Drop="OnDrop"
             DragEnter="OnDragEnter"
             DragLeave="OnDragLeave"
             MouseLeftButtonDown="OnBoxMouseLeftButtonDown"
             MouseLeftButtonUp="OnBoxMouseLeftButtonUp"
+            MouseMove="OnBoxMouseMove"
             MouseRightButtonDown="OnBoxMouseRightButtonDown">
         <Grid>
             <Grid.RowDefinitions>
@@ -299,11 +322,7 @@
             </Thumb.Template>
         </Thumb>
 
-        <!-- 质感层：底部内暗线。顶部那条 2px 分类色条已删除——
-             它没有功能含义，却是整张卡最饱和的颜色，还会戳出 12px 圆角 -->
-        <Rectangle x:Name="BottomShade" Grid.RowSpan="3" Height="1"
-                   VerticalAlignment="Bottom" Margin="-6,0,-6,-9"
-                   Fill="{DynamicResource Theme.Divider}" IsHitTestVisible="False"/>
         </Grid>
     </Border>
+    </Grid>
 </Window>

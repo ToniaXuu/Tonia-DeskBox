@@ -28,11 +28,19 @@ public partial class BoxWindow : Window
     private readonly AppearanceTheme _theme;
     private bool _dropActive;
     private PanelWindow? _panel;
-    private bool _dragging;
+    private BoxSettingsWindow? _settingsWindow;
+    private bool _pressed;          // 左键已按下，等待判定是点击还是拖动
+    private bool _dragging;         // 已越过阈值，进入实际拖动
+    private bool _resizing;
     private System.Windows.Vector _grabOffset;
     private PixelPoint _dragStartPx;
-    private DispatcherTimer? _dragTimer;
+    private double _dragDpi = 1;
+    private BoxArea _dragCard;
+    private readonly List<BoxArea> _dragObstacles = new();
     private readonly BoxWatcher _watcher;
+
+    /// <summary>是否正在被拖动：守护 / 自愈 / 间距检查在此期间让路，避免拖动中途重排窗口。</summary>
+    internal bool IsDragging => _dragging;
 
     /// <summary>映射盒看得见的是目标目录，普通盒是自己的数据目录。</summary>
     public bool IsPortal => ConfigStore.IsPortal(Box);
@@ -48,6 +56,9 @@ public partial class BoxWindow : Window
     private double _resizeStartH;
     private PixelPoint _resizeOrigin;   // 开始缩放时的屏幕光标位置
     private bool _resizeHeightFixed;
+    private double _resizeDpi = 1;
+    private double _resizeLeft;
+    private double _resizeTop;
 
     public event Action<BoxConfig>? BoxDeleted;
 
@@ -62,8 +73,9 @@ public partial class BoxWindow : Window
         // 主题挂到窗口资源后，所有 Theme.* 动态资源都从这里解析。
         _theme = AppearanceTheme.Attach(this);
 
-        Left = box.X;
-        Top = box.Y;
+        // 窗口比可见卡片大一圈投影留白：配置里的 X/Y 记的是可见卡片左上角
+        Left = box.X - BoxMetrics.ShadowPad;
+        Top = box.Y - BoxMetrics.ShadowPad;
         ApplyAppearance();
         RefreshBadge();
 
@@ -73,8 +85,13 @@ public partial class BoxWindow : Window
 
         MouseEnter += (_, _) => ApplyInteractionBrush(hover: true);
         MouseLeave += (_, _) => ApplyInteractionBrush(hover: false);
-        DragTimer.Tick += OnDragTick;
         RootBorder.LostMouseCapture += OnBoxLostCapture;
+        SizeChanged += (_, _) =>
+        {
+            UpdateShadowClip();
+            // 预览态宽度由内容自适应：宽度变了可能压到同排邻盒，布局稳定后补一次间距检查
+            if (IsLoaded && !_resizing) (Application.Current as App)?.QueueRowGapCheck();
+        };
         // 面板实时跟随：盒子每次被系统移动都同步面板（定时器只有 16ms 粒度，会有一拍延迟）
         LocationChanged += (_, _) =>
         {
@@ -82,7 +99,14 @@ public partial class BoxWindow : Window
         };
         Closed += (_, _) =>
         {
+            // 窗口关闭时若还在拖动，先摘掉帧回调，避免 CompositionTarget 持有一个已关闭窗口的引用
+            if (_dragging)
+            {
+                CompositionTarget.Rendering -= OnDragFrame;
+                _dragging = false;
+            }
             _panel?.Close();
+            _settingsWindow?.Close();
             _watcher.Dispose();
         };
         Loaded += (_, _) =>
@@ -92,6 +116,14 @@ public partial class BoxWindow : Window
         };
         // SizeToContent 在 Loaded 后才量出真实尺寸，首帧渲染完成后再钳制一次
         ContentRendered += (_, _) => SnapService.ClampIntoScreen(this);
+    }
+
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        if (newDpi.PixelsPerDip > 0) _dragDpi = newDpi.PixelsPerDip;
+        // 跨屏 DPI 变化后描边需要重新取 1 物理像素，否则会变粗/变细
+        ApplyAppearance();
     }
 
     private void OnSourceInitialized(object? sender, EventArgs e)
@@ -150,6 +182,21 @@ public partial class BoxWindow : Window
         Opacity = 1.0;
 
         RootBorder.CornerRadius = Box.Rounded ? new CornerRadius(Box.CornerSize) : new CornerRadius(0);
+        ShadowCaster.CornerRadius = RootBorder.CornerRadius;
+        CardTint.CornerRadius = RootBorder.CornerRadius;
+        SurfaceSheen.CornerRadius = RootBorder.CornerRadius;
+
+        // 描边宽度取「恰好 1 物理像素」：0.5 DIP 在 175% 缩放下是 0.875px，会被抗锯齿
+        // 抹成两行灰白；1/dpiScale 才是任务栏那种又细又锐的单像素亮线。
+        // 描边 + 内边距总占位保持 13/11（BoxMetrics.PaddingH 依赖这个值），布局不受影响。
+        double dpiScale = 1;
+        try { dpiScale = VisualTreeHelper.GetDpi(this).DpiScaleX; } catch { }
+        if (dpiScale <= 0) dpiScale = 1;
+        double hair = 1.0 / dpiScale;
+        RootBorder.BorderThickness = new Thickness(hair);
+        double padX = 13 - hair, padY = 11 - hair;
+        RootBorder.Padding = new Thickness(padX, padY, padX, padY);
+        UpdateShadowClip();
         Topmost = Box.Topmost;
         NameText.Text = Box.Name;
         PortalTag.Visibility = IsPortal ? Visibility.Visible : Visibility.Collapsed;
@@ -158,14 +205,33 @@ public partial class BoxWindow : Window
         ApplyInteractionBrush(IsMouseOver);
     }
 
+    /// <summary>
+    /// 投影遮罩 = 「窗口内整块矩形」减去「可见卡片圆角矩形」。
+    /// ShadowCaster 用实心黑做投影源，但它的本体只允许出现在卡片之外：
+    /// 环形裁剪切掉卡片内部后，半透明表面不会被实心背板堵死，只留下外侧的柔和阴影。
+    /// </summary>
+    private void UpdateShadowClip()
+    {
+        double pad = BoxMetrics.ShadowPad;
+        double w = ActualWidth - pad * 2, h = ActualHeight - pad * 2;
+        if (w <= 0 || h <= 0) return;
+        double r = Box.Rounded ? Box.CornerSize : 0;
+        var outer = new RectangleGeometry(new Rect(-pad, -pad, w + pad * 2, h + pad * 2));
+        var inner = new RectangleGeometry(new Rect(0, 0, w, h), r, r);
+        ShadowHost.Clip = new CombinedGeometry(GeometryCombineMode.Exclude, outer, inner);
+    }
+
     private void ApplyInteractionBrush(bool hover)
     {
         string bgKey = _dropActive ? ThemeKeys.SurfaceDrop
             : hover ? ThemeKeys.SurfaceHover : ThemeKeys.Surface;
         string borderKey = _dropActive ? ThemeKeys.BorderDrop
             : hover ? ThemeKeys.BorderHover : ThemeKeys.Border;
-        RootBorder.Background = _theme.BrushOf(bgKey);
+        string sheenKey = _dropActive ? ThemeKeys.SheenDrop
+            : hover ? ThemeKeys.SheenHover : ThemeKeys.Sheen;
+        CardTint.Background = _theme.BrushOf(bgKey);
         RootBorder.BorderBrush = _theme.BrushOf(borderKey);
+        SurfaceSheen.Background = _theme.BrushOf(sheenKey);
     }
 
     private void ApplySizeMode()
@@ -184,12 +250,14 @@ public partial class BoxWindow : Window
             // 宽度吸附到整列：否则拖动改宽时换行点会在两列之间反复跳，视觉上就是盒子在抖
             double wanted = Math.Max(Box.W, BoxMetrics.ContentMinWidth);
             Box.W = BoxMetrics.Snap(wanted, out _);
-            Width = Box.W;
+            // 窗口尺寸 = 可见卡片 + 两侧投影留白（配置与 BoxMetrics 都只描述卡片）
+            double pad2 = BoxMetrics.ShadowPad * 2;
+            Width = Box.W + pad2;
 
             if (Box.H > 0)
             {
                 SizeToContent = SizeToContent.Manual;
-                Height = Math.Max(Box.H, 80);
+                Height = Math.Max(Box.H, 80) + pad2;
             }
             else
             {
@@ -372,21 +440,21 @@ public partial class BoxWindow : Window
         var menu = new ContextMenu();
         AppearanceTheme.AttachMenu(menu, Box, _config.Settings.MenuOpacity, this);
 
-        var miOpen = new MenuItem { Header = "打开" };
+        var miOpen = new MenuItem { Header = "打开", Icon = MenuIcons.Create("open") };
         miOpen.Click += (_, _) => ShortcutService.Open(item.FilePath);
         menu.Items.Add(miOpen);
 
-        var miLoc = new MenuItem { Header = "打开所在位置" };
+        var miLoc = new MenuItem { Header = "打开所在位置", Icon = MenuIcons.Create("folder") };
         miLoc.Click += (_, _) => ShortcutService.OpenContainingFolder(item.FilePath);
         menu.Items.Add(miLoc);
 
-        var miProp = new MenuItem { Header = "属性" };
+        var miProp = new MenuItem { Header = "属性", Icon = MenuIcons.Create("info") };
         miProp.Click += (_, _) => ShortcutService.ShowProperties(item.FilePath);
         menu.Items.Add(miProp);
 
         menu.Items.Add(new Separator());
 
-        var miBack = new MenuItem { Header = "放回桌面" };
+        var miBack = new MenuItem { Header = "放回桌面", Icon = MenuIcons.Create("desktop") };
         miBack.Click += (_, _) => MoveInlineBack(item);
         menu.Items.Add(miBack);
 
@@ -417,10 +485,17 @@ public partial class BoxWindow : Window
 
     private void OnResizeStarted(object sender, DragStartedEventArgs e)
     {
-        _resizeStartW = ActualWidth;
-        _resizeStartH = ActualHeight;
+        double pad = BoxMetrics.ShadowPad;
+        _resizeStartW = Math.Max(0, ActualWidth - pad * 2);
+        _resizeStartH = Math.Max(0, ActualHeight - pad * 2);
         _resizeOrigin = ScreenUtil.CursorPosition();
         _resizeHeightFixed = Box.H > 0;
+        _resizeLeft = Left + pad;
+        _resizeTop = Top + pad;
+        try { _resizeDpi = VisualTreeHelper.GetDpi(this).PixelsPerDip; }
+        catch { _resizeDpi = 1; }
+        if (_resizeDpi <= 0) _resizeDpi = 1;
+        _resizing = true;
     }
 
     private void OnResizeDrag(object sender, DragDeltaEventArgs e)
@@ -432,66 +507,89 @@ public partial class BoxWindow : Window
         // 相邻两帧算出来的相对位移会一正一负，宽度就在两档之间来回跳。
         // 量绝对距离对这个反馈环免疫。
         var p = ScreenUtil.CursorPosition();
-        double dpi;
-        try { dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip; }
-        catch { return; }
-        if (dpi <= 0) return;
+        double dpi = _resizeDpi > 0 ? _resizeDpi : 1;
 
         double dx = (p.X - _resizeOrigin.X) / dpi;
         double dy = (p.Y - _resizeOrigin.Y) / dpi;
 
+        double pad = BoxMetrics.ShadowPad;
+        double pad2 = pad * 2;
+        bool fixedHeight = _resizeHeightFixed || dy > 4;
+        double currentH = Math.Max(0, ActualHeight - pad2);
+        double desiredH = fixedHeight ? Math.Clamp(_resizeStartH + dy, 100, 460) : Math.Max(currentH, 80);
+
         // 吸附到整列：每跨过一整列才变一次，换行点不会在临界宽度上反复跳
-        Box.W = BoxMetrics.Snap(_resizeStartW + dx, out _);
-        Width = Box.W;
+        double snappedW = BoxMetrics.Snap(_resizeStartW + dx, out _);
+
+        // 碰撞约束：左上角固定，宽度/高度不能越过屏幕边界、也不能撞进别的盒子。
+        // 旧实现只按屏幕钳制，向右下拖大盒子会直接盖到邻盒上。
+        var hwnd = new WindowInteropHelper(this).Handle;
+        BoxArea work;
+        if (hwnd != IntPtr.Zero)
+        {
+            var waPx = ScreenUtil.WorkAreaPx(hwnd);
+            work = new BoxArea(waPx.X / dpi, waPx.Y / dpi, waPx.Width / dpi, waPx.Height / dpi);
+        }
+        else
+        {
+            work = new BoxArea(_resizeLeft, _resizeTop, 100000, 100000);
+        }
+
+        _dragObstacles.Clear();
+        foreach (var w in OtherBoxWindows())
+        {
+            if (ReferenceEquals(w, this) || !w.IsLoaded) continue;
+            var card = BoxMetrics.CardRect(w);
+            if (card.Width > 0.5 && card.Height > 0.5)
+                _dragObstacles.Add(new BoxArea(card.Left, card.Top, card.Width, card.Height));
+        }
+
+        // 高度可能同时缩小：宽度约束按「当前高度与目标高度的较大者」算，
+        // 避免先写 Width 再写 Height 的瞬间用宽×高临时压到邻盒
+        var (maxW, maxH) = DragConstraintService.ConstrainResize(
+            _resizeLeft, _resizeTop,
+            Math.Max(snappedW, BoxMetrics.ContentMinWidth), Math.Max(desiredH, currentH),
+            BoxMetrics.ContentMinWidth, fixedHeight ? 100 : 80,
+            work, _dragObstacles, BoxPlacementService.Gap);
+
+        // 被边界/邻盒压住时向下取整到整列，避免四舍五入进位又越界
+        Box.W = snappedW <= maxW + 0.01
+            ? snappedW
+            : Math.Max(BoxMetrics.ContentMinWidth, BoxMetrics.SnapFloor(maxW));
+        Width = Box.W + pad2;
 
         // 原本高度自适应时，向下拉才进入固定高度模式
-        if (_resizeHeightFixed || dy > 4)
+        if (fixedHeight)
         {
-            Box.H = Math.Round(Math.Clamp(_resizeStartH + dy, 100, 460));
+            double finalH = Math.Min(Math.Clamp(_resizeStartH + dy, 100, 460), maxH);
+            finalH = Math.Max(80, finalH);
+            Box.H = Math.Round(finalH);
             SizeToContent = SizeToContent.Manual;
-            Height = Box.H;
+            Height = Box.H + pad2;
         }
         _panel?.FollowOwner();
     }
 
     private void OnResizeDone(object sender, DragCompletedEventArgs e)
     {
+        _resizing = false;
         SnapService.ClampIntoScreen(this);
-        Box.X = Left;
-        Box.Y = Top;
+        Box.X = Left + BoxMetrics.ShadowPad;
+        Box.Y = Top + BoxMetrics.ShadowPad;
         ApplySizeMode();
         _store.Save(_config);
         _panel?.FollowOwner();
+        (Application.Current as App)?.QueueRowGapCheck();
     }
 
-    private DispatcherTimer DragTimer => _dragTimer ??= new DispatcherTimer
-    {
-        Interval = TimeSpan.FromMilliseconds(16),
-    };
-
-    private void OnDragTick(object? sender, EventArgs e)
-    {
-        if (!_dragging) return;
-
-        double dpi;
-        try { dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip; }
-        catch { return; }
-
-        // 期望位置始终从原始光标坐标重算，吸附结果不会累积到下一帧；
-        // 吸附→贴盒→防重叠→钳制全部在值上算完，只写一次窗口位置（避免多次 SetWindowPos 抽搐）
-        var p = ScreenUtil.CursorPosition();
-        double x = p.X / dpi - _grabOffset.X;
-        double y = p.Y / dpi - _grabOffset.Y;
-        var others = Application.Current is App app
-            ? app.BoxWindows.Where(w => !ReferenceEquals(w, this))
-            : null;
-        if (SnapService.ApplyDragPosition(this, x, y, others))
-        {
-            Box.X = Left;
-            Box.Y = Top;
-            _panel?.FollowOwner();
-        }
-    }
+    // ---------- 拖动 ----------
+    // 拖动改为「帧同步 + 单次 SetWindowPos」：
+    // - 之前用 16ms 的 DispatcherTimer（默认 Background 优先级）轮询光标，会和渲染抢消息循环，
+    //   节拍还和显示器刷新不同步；换成 CompositionTarget.Rendering 后每帧最多移动一次、与刷新对齐。
+    // - 之前每帧分别写 Window.Left / Window.Top，一次移动要发两次 SetWindowPos 并穿过 WPF 属性管线；
+    //   现在一次 SetWindowPos(SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) 完成，开销减半。
+    // - 越过阈值之前不创建拖动会话，也不挂渲染回调：单击盒子开面板不再触发任何移动/求解。
+    // - 每帧只做纯几何求解（DragConstraintService），不再反复取窗口 DPI、装 LINQ 序列。
 
     private void OnBoxMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
@@ -499,53 +597,179 @@ public partial class BoxWindow : Window
         try
         {
             double dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
-            _grabOffset = new System.Windows.Vector(p.X / dpi - Left, p.Y / dpi - Top);
+            _grabOffset = new System.Windows.Vector(
+                p.X / dpi - (Left + BoxMetrics.ShadowPad),
+                p.Y / dpi - (Top + BoxMetrics.ShadowPad));
         }
         catch { _grabOffset = default; }
         _dragStartPx = p;
-        _dragging = true;
-        DragTimer.Start();
+        _pressed = true;
         RootBorder.CaptureMouse();
+    }
+
+    private void OnBoxMouseMove(object sender, MouseEventArgs e)
+    {
+        if (!_pressed || _dragging || e.LeftButton != MouseButtonState.Pressed) return;
+        var p = ScreenUtil.CursorPosition();
+        double dist = Math.Abs(p.X - _dragStartPx.X) + Math.Abs(p.Y - _dragStartPx.Y);
+        if (dist <= ClickThreshold) return;
+        BeginDrag();
+    }
+
+    private void BeginDrag()
+    {
+        double dpi;
+        try { dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip; }
+        catch { dpi = 1; }
+        if (dpi <= 0) dpi = 1;
+
+        double pad = BoxMetrics.ShadowPad;
+        double w = ActualWidth - pad * 2;
+        double h = ActualHeight - pad * 2;
+        if (w <= 0 || h <= 0) return;
+
+        _dragDpi = dpi;
+        double cardLeft = Left + pad, cardTop = Top + pad;
+        _dragCard = new BoxArea(cardLeft, cardTop, w, h);
+        _dragging = true;
+        CompositionTarget.Rendering += OnDragFrame;
+        // 立刻吃掉当前光标位置，不等下一帧
+        ApplyDragDesired(cardLeft, cardTop);
+    }
+
+    private void OnDragFrame(object? sender, EventArgs e)
+    {
+        if (!_dragging) return;
+        var p = ScreenUtil.CursorPosition();
+        double dpi = _dragDpi <= 0 ? 1 : _dragDpi;
+        ApplyDragDesired(p.X / dpi - _grabOffset.X, p.Y / dpi - _grabOffset.Y);
+    }
+
+    /// <summary>当前进程中其它盒子窗口：正式运行走 App.BoxWindows，离屏测试环境走 Application.Windows。</summary>
+    private static IEnumerable<BoxWindow> OtherBoxWindows()
+    {
+        if (Application.Current is App app) return app.BoxWindows;
+        return Application.Current?.Windows.OfType<BoxWindow>() ?? Enumerable.Empty<BoxWindow>();
+    }
+
+    /// <summary>把卡片移到期望的 DIP 位置（已过吸附 + 碰撞约束），有变化才发一次 SetWindowPos。</summary>
+    private void ApplyDragDesired(double desiredLeft, double desiredTop)
+    {
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == IntPtr.Zero) return;
+        double dpi = _dragDpi <= 0 ? 1 : _dragDpi;
+
+        // 工作区按当前窗口所在显示器实时取：跨屏拖动时自动跟上任务栏/分辨率
+        var waPx = ScreenUtil.WorkAreaPx(hwnd);
+        var work = new BoxArea(waPx.X / dpi, waPx.Y / dpi, waPx.Width / dpi, waPx.Height / dpi);
+
+        // 其它盒子的卡片矩形实时取（别的盒子可能被 watcher 刷新改了尺寸），复用 List 避免每帧分配
+        _dragObstacles.Clear();
+        foreach (var w in OtherBoxWindows())
+        {
+            if (ReferenceEquals(w, this) || !w.IsLoaded) continue;
+            var card = BoxMetrics.CardRect(w);
+            if (card.Width > 0.5 && card.Height > 0.5)
+                _dragObstacles.Add(new BoxArea(card.Left, card.Top, card.Width, card.Height));
+        }
+
+        var (nx, ny) = SnapService.ComputeDragPosition(
+            desiredLeft, desiredTop,
+            _dragCard.X, _dragCard.Y,
+            _dragCard.W, _dragCard.H,
+            work, _dragObstacles);
+
+        if (Math.Abs(nx - _dragCard.X) < 0.05 && Math.Abs(ny - _dragCard.Y) < 0.05) return;
+
+        _dragCard = new BoxArea(nx, ny, _dragCard.W, _dragCard.H);
+        SnapService.MoveCardWindow(hwnd, nx, ny, dpi);
+        Box.X = nx;
+        Box.Y = ny;
     }
 
     private void OnBoxMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
-        if (!_dragging) return;
-        EndDrag();
+        if (!_pressed && !_dragging) return;
+
+        if (_dragging)
+        {
+            EndDrag();
+            _store.Save(_config);
+            return;
+        }
+
+        // 没越过阈值：按点击处理（打开/收起面板），盒子一像素都不动
+        _pressed = false;
+        if (RootBorder.IsMouseCaptured) RootBorder.ReleaseMouseCapture();
 
         var end = ScreenUtil.CursorPosition();
         double dist = Math.Abs(end.X - _dragStartPx.X) + Math.Abs(end.Y - _dragStartPx.Y);
-        if (dist < ClickThreshold)
-        {
-            // 拖动与点击共用同一个阈值：没挪动就当作点击，三档都打开面板
-            TogglePanel();
-        }
-        else
-        {
-            _store.Save(_config);
-        }
+        if (dist < ClickThreshold) TogglePanel();
     }
 
     private void OnBoxLostCapture(object? sender, MouseEventArgs e)
     {
         if (_dragging) EndDrag();
+        _pressed = false;
     }
 
     private void EndDrag()
     {
-        _dragging = false;
-        DragTimer.Stop();
-        if (RootBorder.IsMouseCaptured) RootBorder.ReleaseMouseCapture();
+        if (!_dragging)
+        {
+            _pressed = false;
+            if (RootBorder.IsMouseCaptured) RootBorder.ReleaseMouseCapture();
+            return;
+        }
 
-        // 松手补一次吸附+防重叠+钳制（最后一帧光标可能晚于定时器）
-        var others = Application.Current is App app
-            ? app.BoxWindows.Where(w => !ReferenceEquals(w, this))
-            : null;
-        SnapService.ApplyDragPosition(this, Left, Top, others);
-        Box.X = Left;
-        Box.Y = Top;
+        // 松手补一帧：最后一帧光标位置可能还没被渲染帧采样到
+        var end = ScreenUtil.CursorPosition();
+        double dpi = _dragDpi <= 0 ? 1 : _dragDpi;
+        ApplyDragDesired(end.X / dpi - _grabOffset.X, end.Y / dpi - _grabOffset.Y);
+
+        CompositionTarget.Rendering -= OnDragFrame;
+        _dragging = false;
+
+        // WPF 会随 WM_MOVE 同步 Left/Top；这里只在确有偏差时同步一次，
+        // 避免残留位置和配置不一致（例如窗口被系统消息异步更新）。
+        double pad = BoxMetrics.ShadowPad;
+        double wantLeft = _dragCard.X - pad, wantTop = _dragCard.Y - pad;
+        if (Math.Abs(Left - wantLeft) > 0.05 || Math.Abs(Top - wantTop) > 0.05)
+        {
+            Left = wantLeft;
+            Top = wantTop;
+        }
+        Box.X = _dragCard.X;
+        Box.Y = _dragCard.Y;
+        _pressed = false;
+        if (RootBorder.IsMouseCaptured) RootBorder.ReleaseMouseCapture();
         _panel?.FollowOwner();
+        (Application.Current as App)?.QueueRowGapCheck();
     }
+
+    // 测试辅助：让 ScreenshotKit 能驱动真实窗口走同一条拖动求解/移动路径
+    internal void TestBeginDrag()
+    {
+        double dpi;
+        try { dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip; }
+        catch { dpi = 1; }
+        if (dpi <= 0) dpi = 1;
+        double pad = BoxMetrics.ShadowPad;
+        double w = ActualWidth - pad * 2, h = ActualHeight - pad * 2;
+        if (w <= 0 || h <= 0) return;
+        _dragDpi = dpi;
+        _dragCard = new BoxArea(Left + pad, Top + pad, w, h);
+        _dragging = true;
+    }
+
+    internal void TestDragTo(double cardLeft, double cardTop)
+    {
+        if (_dragging) ApplyDragDesired(cardLeft, cardTop);
+    }
+
+    internal BoxArea TestDragCard => _dragCard;
+
+    internal void TestEndDrag() => EndDrag();
 
     private void OnBoxMouseRightButtonDown(object sender, MouseButtonEventArgs e)
     {
@@ -579,13 +803,27 @@ public partial class BoxWindow : Window
         OpenPanel(PanelOpenMode.Search);
     }
 
+    /// <summary>离屏截图 / 回归用：构建与右键盒子完全相同的一份菜单（不弹出）。</summary>
+    internal ContextMenu BuildContextMenuForTest() => BuildContextMenu();
+
     private ContextMenu BuildContextMenu()
     {
         var menu = new ContextMenu();
         AppearanceTheme.AttachMenu(menu, Box, _config.Settings.MenuOpacity, this);
 
+        // 设置入口放在最上面：右键盒子第一眼就能进外观设置
+        var miSettings = new MenuItem
+        {
+            Header = "盒子设置…",
+            FontWeight = FontWeights.SemiBold,
+            Icon = MenuIcons.Create("settings"),
+        };
+        miSettings.Click += (_, _) => OpenSettings();
+        menu.Items.Add(miSettings);
+        menu.Items.Add(new Separator());
+
         // 展示方式：三档单选，换到哪一档都由 ApplySizeMode 统一收敛
-        var miMode = new MenuItem { Header = "展示方式" };
+        var miMode = new MenuItem { Header = "展示方式", Icon = MenuIcons.Create("layers") };
         miMode.Items.Add(ModeItem("缩略图 + 标题", BoxDisplayMode.Preview, "折叠：标题下面挂 3 个文件缩略图和总数"));
         miMode.Items.Add(ModeItem("仅标题", BoxDisplayMode.TitleOnly, "折叠：只留一行标题，最省地方"));
         miMode.Items.Add(ModeItem("显示内容", BoxDisplayMode.Content, "盒子内嵌图标网格，点空白处打开面板"));
@@ -593,13 +831,9 @@ public partial class BoxWindow : Window
 
         menu.Items.Add(new Separator());
 
-        var miSettings = new MenuItem { Header = "盒子设置…" };
-        miSettings.Click += (_, _) => OpenSettings();
-        menu.Items.Add(miSettings);
-
         if (IsPortal)
         {
-            var miOpenPortal = new MenuItem { Header = "打开映射的文件夹" };
+            var miOpenPortal = new MenuItem { Header = "打开映射的文件夹", Icon = MenuIcons.Create("folder") };
             miOpenPortal.Click += (_, _) =>
             {
                 try { Process.Start("explorer.exe", SourceDir); }
@@ -607,13 +841,13 @@ public partial class BoxWindow : Window
             };
             menu.Items.Add(miOpenPortal);
 
-            var miRetarget = new MenuItem { Header = "更改映射目标…" };
+            var miRetarget = new MenuItem { Header = "更改映射目标…", Icon = MenuIcons.Create("swap") };
             miRetarget.Click += (_, _) => ChangePortalTarget();
             menu.Items.Add(miRetarget);
         }
         else
         {
-            var miData = new MenuItem { Header = "打开数据目录" };
+            var miData = new MenuItem { Header = "打开数据目录", Icon = MenuIcons.Create("folder") };
             miData.Click += (_, _) => Process.Start("explorer.exe", SourceDir);
             menu.Items.Add(miData);
         }
@@ -624,6 +858,7 @@ public partial class BoxWindow : Window
         // 映射盒里的文件不归本程序管：删盒子只摘掉这扇"窗"，绝不能删目标目录
         var miDelete = new MenuItem
         {
+            Icon = MenuIcons.Create("trash"),
             Header = IsPortal
                 ? "移除这个映射盒子"
                 : count > 0 ? $"删除盒子（内有 {count} 个文件）" : "删除盒子",
@@ -646,6 +881,12 @@ public partial class BoxWindow : Window
             IsCheckable = true,
             IsChecked = Box.DisplayMode == mode,
             ToolTip = tip,
+            Icon = MenuIcons.Create(mode switch
+            {
+                BoxDisplayMode.Preview => "tidy",
+                BoxDisplayMode.TitleOnly => "sort-name",
+                _ => "desktop",
+            }),
         };
         item.Click += (_, _) => SetDisplayMode(mode);
         return item;
@@ -677,14 +918,25 @@ public partial class BoxWindow : Window
         if (Application.Current is App app) app.RecreateBox(Box);
     }
 
-    private void OpenSettings()
+    internal void OpenSettings()
     {
-        var dlg = new BoxSettingsWindow(Box, _config, _store) { Owner = this };
-        dlg.ShowDialog();
-        if (!dlg.Applied) return;
+        // 独立窗口（非模态）：不阻塞盒子交互；同一盒子的设置窗只保留一个。
+        // 实时预览、未保存态与保存/还原都在设置窗口内部处理，这里不需要等它关闭。
+        if (_settingsWindow is { IsLoaded: true })
+        {
+            if (_settingsWindow.WindowState == WindowState.Minimized)
+                _settingsWindow.WindowState = WindowState.Normal;
+            _settingsWindow.Activate();
+            return;
+        }
 
-        _store.Save(_config);
-        ApplySettings();
+        var win = new BoxSettingsWindow(Box, _config, _store);
+        _settingsWindow = win;
+        win.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_settingsWindow, win)) _settingsWindow = null;
+        };
+        win.Show();
     }
 
     public void ApplySettings()
